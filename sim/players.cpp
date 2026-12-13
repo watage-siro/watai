@@ -1,4 +1,5 @@
 #include "players.h"
+#include "kan_shadow.h"
 
 #include <algorithm>
 #include <array>
@@ -537,6 +538,7 @@ Action EvPlayer::onDraw(const View& v) {
         census_.executedTenpai += tenpaiAfterDiscard(state.hand, discard.tileType, ctx);
         return discard;
     }
+    if (profile_.kanShadow) profile_.kanShadow->draw(v, makeEvCtx(v, true), profile_.params);
     const bool open = profile_.pon && !v.melds[v.self].empty();
     if ((profile_.pon || profile_.ponCensus) && !v.melds[v.self].empty()) {
         const auto state = legalStateFor(v);
@@ -1237,7 +1239,8 @@ bool EvPlayer::decidePon(const View& v, int discarder, PhysTile tile) {
     return ponResponse;
 }
 
-Action EvPlayer::onDiscard(const View& v, int discarder, PhysTile tile, bool) {
+Action EvPlayer::onDiscard(const View& v, int discarder, PhysTile tile, bool declaration) {
+    if (profile_.kanShadow) profile_.kanShadow->discard(v, discarder, tile, declaration);
     Action a;
     if (static_cast<int>(v.hand.size()) % 3 == 1) {
         const Counts closed = countsOf(v.hand);

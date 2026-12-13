@@ -17,6 +17,7 @@
 //   --ev-[no-]nuki-value   early structural nuki estimator (default ON)
 //   --ev-pon               enable EV seat pon decisions (default OFF)
 //   --pon-log PATH         log decisions as JSONL (implies --ev-pon)
+//   --kan-shadow-log PATH log EV kan opportunities without changing policy
 //   --pon-census PATH      shadow legal pon opportunities on the EV seat
 //   --nuki-log PATH        log EV nuki decisions without changing policy
 //   --ev-latency-log PATH  write JSONL latency for root EV decisions
@@ -39,6 +40,9 @@
 #include "dan_pt.h"
 #include "engine.h"
 #include "players.h"
+#include "kan_shadow.h"
+#include <optional>
+#include <iostream>
 
 using namespace sim;
 
@@ -128,7 +132,7 @@ int main(int argc, char** argv) {
     std::string tracePath;
     bool nukiValue = EvProfile{}.nukiValue;
     bool evPon = false;
-    std::string ponPath, ponLogPath;
+    std::string ponPath, ponLogPath, kanPath;
     std::string nukiPath;
     std::string evLatencyPath;
     for (int i = 1; i < argc; ++i) {
@@ -180,6 +184,13 @@ int main(int argc, char** argv) {
             }
             (production ? ponLogPath : ponPath) = argv[++i];
         }
+        else if (!std::strcmp(argv[i], "--kan-shadow-log")) {
+            if (i + 1 == argc || !argv[i + 1][0] || !std::strncmp(argv[i + 1], "--", 2)) {
+                std::fprintf(stderr, "--kan-shadow-log requires a path\n");
+                return 2;
+            }
+            kanPath = argv[++i];
+        }
         else if (!std::strcmp(argv[i], "--nuki-log")) {
             if (i + 1 == argc || argv[i + 1][0] == '\0') {
                 std::fprintf(stderr, "--nuki-log requires a path\n");
@@ -214,6 +225,11 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "--games is too large for --crn\n");
         return 2;
     }
+    if (!kanPath.empty() && (profile == "none" || kanPath == logPath || kanPath == tracePath ||
+            kanPath == ponPath || kanPath == ponLogPath || kanPath == nukiPath || kanPath == evLatencyPath)) {
+        std::fprintf(stderr, "--kan-shadow-log requires an EV seat and a separate log path\n");
+        return 2;
+    }
     std::ofstream logFile;
     EngineOptions opt;
     opt.validate = validate;
@@ -230,6 +246,15 @@ int main(int argc, char** argv) {
     liveProfile.params.commonTurnEnabled = commonTurnEnabled;
     simProfile.params.commonTurnEnabled = commonTurnEnabled;
     liveProfile.nukiValue = simProfile.nukiValue = nukiValue;
+    std::optional<std::ofstream> kanFile;
+    std::optional<KanShadow> kan;
+    if (!kanPath.empty()) {
+        if (!kanFile.emplace(kanPath)) {
+            std::fprintf(stderr, "cannot open kan shadow log: %s\n", kanPath.c_str());
+            return 2;
+        }
+        liveProfile.kanShadow = simProfile.kanShadow = &kan.emplace(*kanFile);
+    }
     std::ofstream ponFile, ponLogFile;
     if (!ponLogPath.empty()) {
         evPon = true;
@@ -364,6 +389,14 @@ int main(int argc, char** argv) {
     if (profile != "none") {
         evStats.print(profile == "live" ? "ev-live" : "ev-sim");
         opponentStats.print(l1 ? "control-sim" : "heuristic");
+    }
+    if (kan) {
+        kan->summary(std::cerr);
+        kanFile->close();
+        if (!*kanFile) {
+            std::fprintf(stderr, "cannot write kan shadow log: %s\n", kanPath.c_str());
+            return 2;
+        }
     }
     if (evPon || !ponPath.empty()) {
         const auto& c = (profile == "live" ? evLive : evSim).ponCensusCounters();

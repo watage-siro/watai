@@ -36,6 +36,8 @@ public:
     Action onNuki(const View&, int) override;
 };
 
+struct KanShadow;
+
 struct EvProfile {
     sanma::EvParams params;
     // SIM preset: root shanten >= 3 discards fall back to the
@@ -66,6 +68,7 @@ struct EvProfile {
     std::ostream* ponLogOut = nullptr;
     bool ponCensus = false;
     std::ostream* ponCensusOut = nullptr;
+    KanShadow* kanShadow = nullptr;
 };
 
 struct PonCensusCounters {
