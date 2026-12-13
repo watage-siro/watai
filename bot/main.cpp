@@ -1454,7 +1454,8 @@ struct Bot : InputMachine {
                     {"target", ev.value("actor", -1)},
                     {"pai", pai}};
         }
-        if (ponEnabled()) {
+        // U02: only ron can interrupt a pending four-kan abort.
+        if (ponEnabled() && !fourKanAbort()) {
             const WindowContext window{DecisionWindow::DiscardResponse, idx, isRedFive(pai)};
             const auto state = legalState(false);
             if (isLegal(state, window, {LegalActionKind::Pon})) {

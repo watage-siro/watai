@@ -24,6 +24,10 @@ target_link_libraries(test_score PRIVATE engine)
 add_executable(test_ev tests/test_ev.cpp)
 target_link_libraries(test_ev PRIVATE engine)
 
+add_executable(test_bot_pon tests/test_bot_pon.cpp sim/engine.cpp sim/players.cpp)
+target_include_directories(test_bot_pon PRIVATE sim third_party)
+target_link_libraries(test_bot_pon PRIVATE engine)
+
 add_executable(sanma_bot bot/main.cpp)
 target_link_libraries(sanma_bot PRIVATE engine)
 
@@ -67,3 +71,4 @@ enable_testing()
 add_test(NAME shanten COMMAND test_shanten)
 add_test(NAME score COMMAND test_score)
 add_test(NAME ev COMMAND test_ev)
+add_test(NAME bot_pon COMMAND test_bot_pon)

@@ -83,7 +83,7 @@ struct Replay {
         v.ponCalledType = x.type;
     }
 
-    void start(std::vector<std::string> hand, bool previous = false) {
+    void startKyoku(const std::vector<std::string>& hand) {
         v = {};
         v.dealer = 1;
         v.honba = 1;
@@ -94,6 +94,10 @@ struct Replay {
         std::vector<std::string> hidden(13, "?");
         events.push_back({{"type","start_kyoku"},{"oya",1},{"bakaze","E"},{"honba",1},
                           {"scores",v.scores},{"dora_marker","1p"},{"tehai",{hand,hidden,hidden}}});
+    }
+
+    void start(const std::vector<std::string>& hand, bool previous = false) {
+        startKyoku(hand);
         if (previous) {
             draw(1,"P");
             drop(1,"P");
@@ -230,6 +234,41 @@ void run(bool defense) {
     e.start(win);
     e.respond("P",ActType::Ron);
     require(e.log.str().empty(), "ron reached pon evaluator");
+
+    // U02 is enforced by the sim round engine after collecting responses.
+    // Test the bot's outgoing response directly at the fourth kan boundary.
+    auto fourKanReply = [&](bool split, bool ron) {
+        Replay r(defense);
+        r.startKyoku(ron ? win : white);
+        auto dropDraw = [&](int seat, const char* name) {
+            r.draw(seat,name);
+            r.drop(seat,name);
+        };
+        int turn = 1;
+        for (int i = 0; i < 4; ++i)
+            for (auto name : {"7p","8p","9p","4s","6s","7s","8s","9s","9m"})
+                dropDraw(turn++ % 3,name);
+        auto kan = [&](int seat, const char* t, const char* marker) {
+            r.draw(seat,"?");
+            r.events.push_back({{"type","ankan"},{"actor",seat},{"consumed",{t,t,t,t}}});
+            r.events.push_back({{"type","dora"},{"pai",marker}});
+        };
+        if (split) kan(1,"C","2p");
+        dropDraw(1,"4p");
+        if (!split) kan(2,"C","2p");
+        kan(2,"E","3p");
+        kan(2,"S","5p");
+        kan(2,"F","6p");
+        dropDraw(2,"P");
+        auto result = r.bot.process(r.events);
+        require(r.bot.totalKans() == 4 && r.bot.fourKanAbort() == split, "four kan setup");
+        if (split) require(r.bot.pendingPonDiscard == -1, "pending pon on four kan abort");
+        return result;
+    };
+    require(fourKanReply(false,false).at("type") == "pon", "single player four kans allow pon");
+    require(fourKanReply(true,true) == json{{"type","hora"},{"actor",0},{"target",2},{"pai","P"}},
+            "ron before four kan abort");
+    require(fourKanReply(true,false) == json{{"type","none"}}, "no pon on four kan abort");
 
     Replay f(defense);
     f.start(white);
