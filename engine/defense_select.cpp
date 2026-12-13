@@ -319,8 +319,13 @@ SelectionResult selectDiscard(const SelectorInput& in) {
         c.safeCount = n;
         Counts after = ctx.ownHand;
         after[c.tile]--;
-        c.shantenAfter = shantenFastGated(after);
-        c.blocked = kokushiRootScreenBlocks(after);
+        if (in.fixedMelds > 0) {
+            c.shantenAfter = shantenStandardFastFor(after, 4 - in.fixedMelds);
+            c.blocked = false;
+        } else {
+            c.shantenAfter = shantenFastGated(after);
+            c.blocked = kokushiRootScreenBlocks(after);
+        }
     }
 
     // Filter-then-rank (addendum 2): the screen defines the

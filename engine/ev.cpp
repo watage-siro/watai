@@ -10,6 +10,7 @@
 #include <memory>
 #include <new>
 #include <optional>
+#include <stdexcept>
 #include <unordered_map>
 
 namespace sanma {
@@ -186,12 +187,15 @@ SegFrontier segmentFrontier(const Counts& c, int base, int len, bool suit) {
     return {scratch.data(), static_cast<int>(scratch.size())};
 }
 
-int fastStandard(const Counts& c) {
+int fastStandardFor(const Counts& c, int target) {
     // Reachability over (groups, taatsu, pairs); iterate only the
     // reachable states, encoded as (G*11 + T)*8 + NP. Mirrors
-    // shantenStandard()'s semantics exactly: maximize
-    // 2*groups + min(taatsu, 4-groups) + pair, where pairs beyond the
+    // shantenStandardFor()'s semantics exactly: maximize
+    // 2*groups + min(taatsu, target-groups) + pair, where pairs beyond the
     // single head count as taatsu.
+    // At <=14 tiles, g <= 4 and t + np <= 7, so no state is clipped.
+    // Even for g > target the value grows with g (slope 1), hence
+    // Pareto pruning still holds. Keep the negative remainder as in DFS.
     int cur[6 * 11 * 8], nxt[6 * 11 * 8];
     bool seen[6 * 11 * 8];
     int nCur = 1;
@@ -227,10 +231,14 @@ int fastStandard(const Counts& c) {
         const int np = code % 8, t0 = (code / 8) % 11, g = code / 88;
         const int t = t0 + (np >= 1 ? np - 1 : 0);
         const int v =
-            2 * g + std::min(t, std::max(0, 4 - g)) + (np >= 1 ? 1 : 0);
+            2 * g + std::min(t, target - g) + (np >= 1 ? 1 : 0);
         best = std::max(best, v);
     }
-    return 8 - best;
+    return 2 * target - best;
+}
+
+int fastStandard(const Counts& c) {
+    return fastStandardFor(c, 4);
 }
 
 // --- Bounded flat DP memo ------------------------------------------
@@ -491,11 +499,39 @@ int ukeireFastImpl(const Counts& c) {
     return total;
 }
 
+void validateMelds(const EvContext& ctx) {
+    if (ctx.melds.size() > 4) throw std::invalid_argument("EV: more than four melds");
+}
+
+template<class Shanten>
+int fixedUkeire(Counts c, const EvContext& ctx, Shanten sh) {
+    Counts fixed{};
+    for (const auto& m : ctx.melds)
+        for (int t : m.tiles) ++fixed.at(t);
+    const int base = sh(c);
+    int total = 0;
+    for (int t = 0; t < kTileTypes; ++t) {
+        const int left = 4 - fixed[t] - c[t];
+        if (left <= 0 || isPhantomType(t)) continue;
+        ++c[t];
+        if (sh(c) < base) total += left;
+        --c[t];
+    }
+    return total;
+}
+
+int rootUkeire(const Counts& c, const EvContext& ctx) {
+    if (ctx.melds.empty()) return ukeireFastImpl(c);
+    return fixedUkeire(c, ctx, [&](const Counts& h) { return evShanten(h, ctx); });
+}
+
 // Root shanten-back gate (consult Q3): the hand left after a
 // shanten-back discard plausibly buys hand value -- a chiitoi line
 // (4+ pairs), a honitsu line (one suit + honors >= 9 tiles), or 2+
 // yakuhai pairs/triplets (dragons, seat wind, round wind).
-bool hasValuePotential(const Counts& h13, const EvContext& ctx) {
+bool hasValuePotential(Counts h13, const EvContext& ctx) {
+    for (const auto& m : ctx.melds)
+        for (int t : m.tiles) ++h13.at(t);
     int pairs = 0;
     int suitCount[3] = {0, 0, 0};
     int honors = 0;
@@ -506,7 +542,7 @@ bool hasValuePotential(const Counts& h13, const EvContext& ctx) {
         else
             honors += h13[t];
     }
-    if (pairs >= 4) return true;
+    if (ctx.melds.empty() && pairs >= 4) return true;
     for (int s = 0; s < 3; ++s)
         if (suitCount[s] + honors >= 9) return true;
     const int cand[5] = {31, 32, 33, ctx.seatWind, ctx.roundWind};
@@ -534,6 +570,9 @@ int tierTurns(int rootShanten, int turns, const EvParams& params) {
     return turns; // tenpai / complete: closed form is cheap
 }
 
+// One Evaluator fixes visible and ctx. Only siblings within a single
+// evaluateDiscardsEv share this cache: melds, reds and scoring inputs
+// are fixed. Candidate-specific rivers affect neither score nor shanten.
 struct ScoreCaches {
     std::unordered_map<HandKey, double, KeyHash> tsumo;
     std::unordered_map<HandKey, double, KeyHash> ron;
@@ -553,6 +592,7 @@ public:
           memo_(sharedMemo ? *sharedMemo : *ownedMemo_),
           ownedScores_(sharedScores ? nullptr : std::make_unique<ScoreCaches>()),
           scores_(sharedScores ? *sharedScores : *ownedScores_) {
+        if (!ctx_.melds.empty()) ctx_.riichi = false;
         if (sharedMemo) memo_.resetForReuse();
         dealer_ = (ctx.seatWind == 27);
     }
@@ -586,9 +626,15 @@ public:
     void fillStats(EvStats& st) const { memo_.fillStats(st); }
 
 private:
-    int shantenOf(const Counts& c) { return shantenFastGated(c); }
+    int shantenOf(const Counts& c) {
+        if (ctx_.melds.empty()) return shantenFastGated(c);
+        return evShanten(c, ctx_);
+    }
 
-    int ukeireFast(const Counts& c) { return ukeireFastImpl(c); }
+    int ukeireFast(const Counts& c) {
+        if (ctx_.melds.empty()) return ukeireFastImpl(c);
+        return fixedUkeire(c, ctx_, [&](const Counts& h) { return shantenOf(h); });
+    }
 
     // Memo key. With constant gamma a state's value depends only
     // on (hand, turns) and the key is the historical one. With
@@ -731,7 +777,7 @@ private:
         sc.doraIndicators = ctx_.doraIndicators;
         sc.nukidora = ctx_.nukidora;
         sc.redFives = ctx_.redFives;
-        ScoreResult r = scoreHand(hand13, {}, winTile, sc);
+        ScoreResult r = scoreHand(hand13, ctx_.melds, winTile, sc);
         if (!r.win) return -1.0;
         double s = r.totalPoints;
         if (ctx_.riichi && r.yakuman == 0) {
@@ -769,7 +815,7 @@ private:
         sc.doraIndicators = ctx_.doraIndicators;
         sc.nukidora = ctx_.nukidora;
         sc.redFives = ctx_.redFives;
-        ScoreResult r = scoreHand(hand13, {}, winTile, sc);
+        ScoreResult r = scoreHand(hand13, ctx_.melds, winTile, sc);
         if (!r.win) return -1.0;
         double s = r.totalPoints;
         if (ctx_.riichi && r.yakuman == 0) {
@@ -843,6 +889,7 @@ private:
             }
             const bool ronOn =
                 params_.ronModel && !ctx_.furiten && !riverFuriten;
+            // C1 extrapolates closed-hand ron alpha to open hands.
             const double alpha = ctx_.riichi ? params_.ronAlphaRiichi
                                               : params_.ronAlpha;
             double rawARon = 0.0, rawQRon = 0.0;
@@ -1081,7 +1128,7 @@ private:
         // 3, 2026-12-08), computed once per state: the chiitoi and
         // standard shanten of this hand, and whether the chiitoi
         // gate is open with chiitoi driving the gated value.
-        const bool pairHeavy = pairCount(hand) >= 4;
+        const bool pairHeavy = ctx_.melds.empty() && pairCount(hand) >= 4;
         const int chii0 = pairHeavy ? shantenChiitoi(hand) : 99;
         const int std0 = pairHeavy ? fastStandard(hand) : 99;
         const bool gateOpen = pairHeavy && std0 >= 3 && chii0 < std0;
@@ -1226,7 +1273,7 @@ private:
             // decision layer, and unbounded application explodes
             // the state space.
             const int nBaseCand = nCand; // arbitration adds go past here
-            if (pairCount(h14) >= 4 && rootTurns_ - turns <= 1) {
+            if (ctx_.melds.empty() && pairCount(h14) >= 4 && rootTurns_ - turns <= 1) {
                 int minStd = kTileTypes;
                 int std13[kTileTypes];
                 for (int d = 0; d < kTileTypes; ++d) {
@@ -1356,6 +1403,22 @@ private:
 
 } // namespace
 
+int evUkeireTotal(const Counts& c, const EvContext& ctx) {
+    return rootUkeire(c, ctx);
+}
+
+int shantenStandardFastFor(const Counts& c, int target) {
+    if (target < 0 || target > 4) return shantenStandardFor(c, target);
+    // Separate from closed gated/ungated caches. A fixed meld only
+    // changes the set target. Full-key comparison makes eviction exact.
+    struct Entry { HandKey key; int value; };
+    static Entry memo[1 << 18];
+    const HandKey key = (packHand(c) << 3) | (target + 1);
+    auto& slot = memo[hash128(key) & ((1 << 18) - 1)];
+    if (slot.key != key) slot = {key, fastStandardFor(c, target)};
+    return slot.value;
+}
+
 int shantenFast(const Counts& c) {
     int total = 0;
     for (int v : c) total += v;
@@ -1421,6 +1484,12 @@ int shantenFastGated(const Counts& c) {
     return s;
 }
 
+int evShanten(const Counts& hand, const EvContext& ctx) {
+    if (ctx.melds.empty()) return shantenFastGated(hand);
+    validateMelds(ctx);
+    return shantenStandardFastFor(hand, 4 - static_cast<int>(ctx.melds.size()));
+}
+
 EvResult evaluateHand(const Counts& hand, const Counts& visible,
                       const EvContext& ctx, const EvParams& params,
                       int turns, EvStats* stats) {
@@ -1428,21 +1497,23 @@ EvResult evaluateHand(const Counts& hand, const Counts& visible,
     // horizon cannot alias another state's key (audit 2026-12-06,
     // finding 6 note). Real horizons are <= ~18.
     turns = std::min(turns, 31);
+    validateMelds(ctx);
     Evaluator ev(visible, ctx, params);
-    EvPair r = ev.valueRoot(hand, tierTurns(shantenFastGated(hand), turns, params));
+    EvPair r = ev.valueRoot(hand, tierTurns(evShanten(hand, ctx), turns, params));
     if (stats) ev.fillStats(*stats);
     return {r.ev, r.wp, r.wpT, r.wpR};
 }
 
-static int discardShanten(const Counts& hand, int (&sh13)[kTileTypes]) {
+static int discardShanten(const Counts& hand, const EvContext& ctx,
+                          int (&sh13)[kTileTypes], int excludeTile = -1) {
     // Shanten of every resulting hand and the minimum over discards.
     int minSh = kTileTypes;
     for (int d = 0; d < kTileTypes; ++d) {
         sh13[d] = -1;
-        if (hand[d] <= 0) continue;
+        if (d == excludeTile || hand[d] <= 0) continue;
         Counts h13 = hand;
         h13[d]--;
-        sh13[d] = shantenFastGated(h13);
+        sh13[d] = evShanten(h13, ctx);
         if (sh13[d] < minSh) minSh = sh13[d];
     }
     return minSh;
@@ -1451,7 +1522,8 @@ static int discardShanten(const Counts& hand, int (&sh13)[kTileTypes]) {
 static constexpr int kCommonTurnCap = 6;
 
 static int commonRootTurns(const Counts& hand, const int (&sh13)[kTileTypes],
-                           int minSh, int turns, const EvParams& params) {
+                           int minSh, int turns, const EvParams& params,
+                           int excludeTile = -1) {
     if (minSh == kTileTypes) return -1;
     if (params.commonTurnEnabled) {
         int sharedTurns = turns;
@@ -1470,17 +1542,24 @@ static int commonRootTurns(const Counts& hand, const int (&sh13)[kTileTypes],
     if (params.commonTurnCapEnabled && minSh >= 2) {
         // Shanten-back alignment only changes baseTurns at minSh <= 1.
         for (int d = 0; d < kTileTypes; ++d)
-            if (hand[d] > 0 && tierTurns(sh13[d], turns, params) > kCommonTurnCap)
+            if (d != excludeTile && hand[d] > 0 &&
+                tierTurns(sh13[d], turns, params) > kCommonTurnCap)
                 return kCommonTurnCap;
     }
     return -1;
 }
 
 int commonRootTurns(const Counts& hand, int turns, const EvParams& params) {
+    return commonRootTurns(hand, EvContext{}, turns, params);
+}
+
+int commonRootTurns(const Counts& hand, const EvContext& ctx, int turns,
+                    const EvParams& params, int excludeTile) {
+    validateMelds(ctx);
     if (!params.commonTurnEnabled && !params.commonTurnCapEnabled) return -1;
     int sh13[kTileTypes];
-    const int minSh = discardShanten(hand, sh13);
-    return commonRootTurns(hand, sh13, minSh, std::min(turns, 31), params);
+    const int minSh = discardShanten(hand, ctx, sh13, excludeTile);
+    return commonRootTurns(hand, sh13, minSh, std::min(turns, 31), params, excludeTile);
 }
 
 bool commonRootTurnCapTriggered(int minSh, int turns, const EvParams& params,
@@ -1502,9 +1581,10 @@ std::vector<DiscardEv> evaluateDiscardsEv(const Counts& hand,
                                           bool* rootInvalid,
                                           int* commonTurns) {
     turns = std::min(turns, 31); // see evaluateHand
+    validateMelds(ctx);
     if (effTurns) effTurns->fill(-1);
     int sh13[kTileTypes];
-    const int minSh = discardShanten(hand, sh13);
+    const int minSh = discardShanten(hand, ctx, sh13);
     // Root-only shanten-back (consult Q3): a discard landing at
     // minSh + 1 also gets evaluated (it already was -- every discard
     // is returned), but when at least one such discard plausibly
@@ -1531,13 +1611,13 @@ std::vector<DiscardEv> evaluateDiscardsEv(const Counts& hand,
             if (sh13[d] != minSh) continue;
             Counts h13 = hand;
             h13[d]--;
-            bestMinUkeire = std::max(bestMinUkeire, ukeireFastImpl(h13));
+            bestMinUkeire = std::max(bestMinUkeire, rootUkeire(h13, ctx));
         }
         for (int d = 0; d < kTileTypes && !anyBack; ++d) {
             if (sh13[d] != minSh + 1 || isDora[d]) continue;
             Counts h13 = hand;
             h13[d]--;
-            anyBack = ukeireFastImpl(h13) > bestMinUkeire ||
+            anyBack = rootUkeire(h13, ctx) > bestMinUkeire ||
                       hasValuePotential(h13, ctx);
         }
     }
@@ -1569,20 +1649,23 @@ std::vector<DiscardEv> evaluateDiscardsEv(const Counts& hand,
         // evaluateHand. Each candidate gets an Evaluator built from
         // the reflected inputs. DP values are cleared by generation,
         // and winAggCache_ and swapCache_ remain per-candidate.
-        // The score caches are shared within this call because
-        // computeWinScore and computeWinScoreRon are independent of
-        // the reflected visible counts and own discards. Their other
-        // inputs are fixed across candidates: ctx.seatWind,
-        // ctx.roundWind, ctx.riichi, ctx.doraIndicators, ctx.nukidora,
-        // ctx.redFives, params.ippatsuProb, params.uraDoraExpected, and
-        // dealer_ derived from seatWind. Each (hand13, winTile) score
-        // is therefore bit-identical across sibling candidates.
+        // Siblings can share scores only with the same total red count.
+        // Keep the legacy fixed-red approximation for empty melds (bit
+        // parity). With melds prefer a normal copy at the root. Future
+        // DP discards still do not track red locations.
+        const bool dropsRed = !ctx.melds.empty() && ctx.closedReds[d] == hand[d]
+                              && hand[d] > 0;
         Counts visAfter = visible;
         visAfter[d]++;
         EvContext ctxAfter = ctx;
         ctxAfter.ownDiscards[d]++;
+        if (dropsRed) {
+            --ctxAfter.redFives;
+            --ctxAfter.closedReds[d];
+        }
         if (!workspace) workspace.emplace(params.cachePow2);
-        Evaluator evD(visAfter, ctxAfter, params, &*workspace, &scoreWorkspace);
+        Evaluator evD(visAfter, ctxAfter, params, &*workspace,
+                      dropsRed ? nullptr : &scoreWorkspace);
         const int effT = sharedTurns >= 0
                              ? sharedTurns
                              : tierTurns(sh13[d], baseTurns, params);

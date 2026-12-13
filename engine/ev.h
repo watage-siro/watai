@@ -134,7 +134,7 @@ struct EvContext {
     int roundWind = 27; // tile index
     std::vector<int> doraIndicators; // tile indices
     int nukidora = 0; // nukied Norths (each is 1 dora)
-    int redFives = 0; // red fives in the initial hand (kept fixed, v1)
+    int redFives = 0; // total reds in closed tiles and melds
     // Riichi mode: the hand is (or becomes, after the evaluated
     // discard) riichi-locked: tsumogiri only, wins scored with
     // riichi + ippatsu/ura expectation (EvParams).
@@ -160,7 +160,18 @@ struct EvContext {
     // a transition out of a state reached at depth d of an
     // evaluation sits at absolute turn junme + d.
     int junme = 0;
+    // hand is closed only: 3n+1 or 3n+2, n = 4 - melds.size().
+    // redFives counts closed + melds (including called reds). visible
+    // already includes every meld tile once. Never add them again.
+    // Any meld forces standard shanten and disables riichi, even ankan
+    // alone (C1 limitation). More than four throws std::invalid_argument.
+    std::vector<Meld> melds;
+    // Red copies by type in the closed tiles only. Supply for melded
+    // discard roots so a forced red discard reduces redFives.
+    Counts closedReds{};
 };
+
+int evShanten(const Counts& hand, const EvContext& ctx);
 
 struct EvResult {
     double ev = 0.0;      // expected points won within T draws
@@ -221,6 +232,13 @@ int shantenFast(const Counts& c);
 // pairs/standard condition alone would NOT open the gate for it).
 int shantenFastGated(const Counts& c);
 
+// Improving copies excluding the hand and its fixed melds (no other visibility).
+int evUkeireTotal(const Counts& c, const EvContext& ctx);
+
+// Standard only, including off-size hands (0..14 tiles, 0..4 copies
+// per type, target 0..4). Counts are unchecked on the fast path.
+int shantenStandardFastFor(const Counts& c, int target);
+
 // Value of a 3n+1 (waiting) hand over the next `turns` own draws
 // (subject to the EvParams tier cap for the hand's shanten, unless
 // tierCapsEnabled is false). Tenpai values include ron wins when
@@ -263,6 +281,9 @@ EvResult evaluateHand(const Counts& hand, const Counts& visible,
 // Otherwise its span is at least one, and the two isolated tiles add
 // gaps of at least three each, exceeding the total available span of six.
 int commonRootTurns(const Counts& hand, int turns, const EvParams& params);
+// excludeTile omits a forbidden discard (kuikae) from horizon selection.
+int commonRootTurns(const Counts& hand, const EvContext& ctx, int turns,
+                    const EvParams& params, int excludeTile = -1);
 
 // Latency metadata. minSh and commonTurns are the minimum discard
 // shanten and the shared horizon reported by evaluateDiscardsEv.
