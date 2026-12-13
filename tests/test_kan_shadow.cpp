@@ -38,7 +38,18 @@ struct Fixture {
     }
     Json run(const View& v) {
         EvPlayer(profile).onDraw(v);
-        return Json::parse(stream.str());
+        auto j = Json::parse(stream.str());
+        if (j.contains("diff")) {
+            const double v = j["A_kan"].get<double>() - j["L_kan"].get<double>();
+            const double d = j["A_discard"].get<double>() - j["L_discard"].get<double>();
+            const double best = std::max(d, j.value("V_riichi", d));
+            check(j["diff"] == v - d && j["diffVsBest"] == v - best &&
+                  j[j["kind"] == "ankan" ? "wouldAnkan" : "wouldKakan"] == (v > best),
+                  "attack, loss and best alternative");
+            check(j["rinshanWinProb"] == j["rinshanWinCopies"].get<double>() /
+                  j["unseenTotal"].get<int>(), "rinshan probability");
+        }
+        return j;
     }
 };
 }
@@ -53,10 +64,19 @@ int main() {
         lines >> a >> b;
         check(f.shadow.ankanOpp == 2 && f.shadow.shadowOk == 2 &&
               a["tile"] == 27 && b["tile"] == 31, "both ankan candidates");
+        check(a["decisionId"] == b["decisionId"] && a["candidateCount"] == 2 &&
+              b["candidateCount"] == 2 && f.shadow.drawTurnsWithCandidate == 1 &&
+              f.shadow.ankanTurns == 1, "one decision per draw");
         check(a["unseenTotal"] == 93 && a["nukiAvail"] && a["rinshanKanAvail"] &&
               a["rinshanNukiAvail"], "unseen and alternatives");
         check(a["diff"] == a["V_ankan"].get<double>() - a["V_discard"].get<double>(),
               "value difference");
+        Fixture comparable;
+        v.drawn = v.hand.back() = {29}; // no priority nuki
+        EvPlayer(comparable.profile).onDraw(v);
+        check(comparable.shadow.comparableTurns == 1 &&
+              comparable.shadow.comparableAnkanCandidates == 2 &&
+              !comparable.shadow.comparableKakanCandidates, "two evaluated candidates on one turn");
     }
     auto tenpai = draw({27,27,27,9,10,11,18,19,20,24,25,26,31,27});
     {
@@ -65,7 +85,7 @@ int main() {
         v.riichi[0] = true;
         auto j = f.run(v);
         check(f.shadow.riichiAnkanOpp == 1 && !f.shadow.ankanOpp && !f.shadow.shadowOk &&
-              !j.contains("V_ankan") && !j.contains("ms"), "locked ankan count only");
+              !j["comparable"] && !j.contains("V_ankan") && !j.contains("ms"), "locked ankan count only");
     }
     {
         Fixture f;
@@ -124,12 +144,72 @@ int main() {
     }
     {
         Fixture f;
-        auto v = draw({27,27,27,9,10,11,18,19,20,31,27});
+        auto v = draw({28,28,28,9,10,11,19,20,21,31,28});
         v.melds[0].push_back({MeldKind::Ankan, {{0},{0},{0},{0}}});
         v.doraIndicators = {33,33};
+        // Ankan now retains menzen for scoring as well as legality.
+        for (bool pon : {false, true}) {
+            Fixture closed;
+            closed.profile.pon = pon;
+            auto j = closed.run(v);
+            check(j["riichiAvail"] && !j.contains("riichiEvalLimited") && j.contains("V_riichi") &&
+                  j["currentAction"] == "riichi" && j["comparable"], "closed kan riichi");
+            auto off = closed.profile;
+            off.kanShadow = nullptr;
+            check(EvPlayer(off).onDraw(v).type == ActType::Riichi, "closed kan policy OFF");
+        }
+        auto won = v;
+        won.drawn = won.hand.back() = {31};
+        won.riichi[0] = true;
+        for (bool pon : {false, true}) for (bool phase5 : {false, true}) {
+            auto profile = evSimProfile();
+            profile.pon = pon;
+            profile.phase5 = phase5;
+            const auto expected = pon || phase5 ? ActType::Tsumo : ActType::Discard;
+            check(EvPlayer(profile).onDraw(won).type == expected, "legacy locked tsumo gate");
+            Fixture logged;
+            profile.kanShadow = &logged.shadow;
+            check(EvPlayer(profile).onDraw(won).type == expected, "logged locked tsumo gate");
+        }
+        // Keep the original yakuhai fixture as a separate scoring check.
+        auto original = draw({27,27,27,9,10,11,18,19,20,31,27});
+        original.melds = v.melds;
+        original.doraIndicators = v.doraIndicators;
+        Fixture prior;
+        auto logged = prior.run(original);
+        check(logged["riichiAvail"] && !logged.contains("riichiEvalLimited") &&
+              logged.contains("V_riichi"), "prior closed kan permits riichi evaluation");
+        // Force high reach ron mass to exercise the post-rinshan branch.
+        Fixture rinshan;
+        rinshan.profile.params.ronAlphaRiichi = 1;
+        rinshan.profile.params.ronTotalCap = rinshan.profile.params.ronTileCap = 1;
+        auto later = v;
+        later.drawable = 4;
+        auto r = rinshan.run(later);
+        check(r["riichiAnkanMass"].get<double>() > 0 && r.contains("V_riichiAnkan"),
+              "post-rinshan riichi selected");
+        // Three White draws win dealer haneman (menzen tsumo, rinshan,
+        // four dora, 6000 from each). All other draws reach.
+        const double mass = r["riichiAnkanMass"].get<double>();
+        check(mass == 88.0 / 91 && r["rinshanWinCopies"] == 3 &&
+              std::abs(r["V_ankan"].get<double>() - mass * r["V_riichiAnkan"].get<double>()
+                       - 3.0 / 91 * 12000) < 1e-8, "conditional riichi mean and mass");
+        sanma::EvContext ctx;
+        ctx.melds = toScoreMelds(v.melds[0]);
+        Counts h{};
+        for (int t : {8,9,17,18,26,27,28,29,31,32}) ++h[t];
+        check(sanma::evShanten(h, ctx) == 6 && sanma::shantenStandardFor(h, 3) == 6,
+              "fixed shape ignores kokushi");
+        h = {};
+        for (int t : {8,9,17,18,26}) h[t] = 2;
+        check(sanma::evShanten(h, ctx) == 2 && sanma::shantenStandardFor(h, 3) == 2,
+              "fixed shape ignores chiitoitsu");
+        v.hand.erase(v.hand.begin()+3, v.hand.begin()+6);
+        v.melds[0].push_back({MeldKind::Pon, {{17},{17},{17}}, 1, 17});
+        f.profile.pon = true;
         auto j = f.run(v);
-        check(j["riichiAvail"] && j["riichiEvalLimited"] && !j.contains("V_riichi"),
-              "prior closed kan preserves riichi legality only");
+        check(!j["riichiAvail"] && !j.contains("V_riichi") && j["currentAction"] == "discard" &&
+              j["comparable"], "pon and ankan disable riichi");
     }
     {
         Fixture f;
@@ -147,13 +227,14 @@ int main() {
         v.doraIndicators = {27}; // inconsistent public pool, fifth East
         auto j = f.run(v);
         check(f.shadow.shadowFail == 1 && !f.shadow.shadowOk && j.contains("failure") &&
-              !j.contains("diff"), "failed observation");
+              !j.contains("diff") && !f.shadow.comparableAnkanCandidates, "failed observation");
     }
     {
         Fixture f;
         auto v = draw({0,9,10,11,18,19,20,24,25,26,31});
         v.melds[0].push_back({MeldKind::Pon, {{0},{0},{0}}, 1, 0});
-        check(f.run(v)["kind"] == "kakan" && f.shadow.kakanOpp == 1, "independent kakan");
+        check(f.run(v)["kind"] == "kakan" && f.shadow.kakanOpp == 1 &&
+              f.shadow.comparableKakanCandidates == 1, "independent kakan");
     }
     {
         Fixture f;
@@ -166,7 +247,213 @@ int main() {
         EvPlayer(f.profile).onDiscard(v, 1, {9}, false);
         auto j = Json::parse(f.stream.str());
         check(f.shadow.daiminkanOpp == 1 && f.shadow.daiminkanRonAvail == 1 &&
-              j["daiminkanRonAvail"] && j["gapToSecond"] == 15000, "ron priority");
+              j["currentAction"] == "ron" && j["daiminkanRonAvail"] && j["gapToSecond"] == 15000, "ron priority");
+    }
+    {
+        Fixture f;
+        f.profile.params.ronModel = false;
+        auto j = f.run(tenpai);
+        check(j["realTurnsDiscard"] == 1 && j["realTurnsKan"] == 0 &&
+              j["dpTurnsDiscard"] == 1 && j["dpTurnsKan"] == -1 && j["terminalKan"],
+              "D=3 replacement exhausts own draws");
+        auto s = legalStateFor(tenpai);
+        s.hand[27] -= 4;
+        s.melds.push_back({MeldKind::Ankan, {27,27,27,27}});
+        const double p = 3.0 / 93;
+        const double bound = p * detail::winPoints(s, 31, true, true) + (1-p)*1500;
+        check(j["A_kan"].get<double>() <= bound + 1e-8 && j["A_kan"].get<double>() > 1000,
+              "only replacement wins and survival-weighted exhaustive receipts");
+    }
+    {
+        auto v = draw({27,27,27,27,31});
+        for (int t : {0,8,32})
+            v.melds[0].push_back({MeldKind::Ankan, {{t},{t},{t},{t}}});
+        v.doraIndicators = {33,33,33,33};
+        for (int d : {1,2,4,5,7,8,37,38,40}) {
+            Fixture f;
+            v.drawable = d;
+            auto j = f.run(v);
+            const int normal = d/3, kan = (d-1)/3;
+            check(j["realTurnsDiscard"] == normal && j["realTurnsKan"] == kan &&
+                  j["budgetTurnsDiscard"] == std::min(12, normal) &&
+                  j["budgetTurnsKan"] == std::min(12, kan) &&
+                  j["terminalDiscard"] == (normal == 0) && j["terminalKan"] == (kan == 0) &&
+                  j["dpTurnsDiscard"] == (normal ? std::min(12, normal) : -1) &&
+                  j["dpTurnsKan"] == (kan ? std::min(12, kan) : -1), "wall boundaries");
+            check(j["fourthKan"] && !j["suukaikanPending"] && j["continuationEvaluated"],
+                  "own fourth kan continues");
+        }
+    }
+    {
+        Fixture f;
+        auto v = draw({9,9,9,9,10,11,18,19,20,24,25,26,31,31});
+        auto first = v;
+        first.hand[0] = {12};
+        EvPlayer(f.profile).onDraw(first);
+        auto j = f.run(v);
+        check(j["decisionId"] == 2 && j["currentAction"] == "tsumo" && j["priorityAction"] &&
+              !j["comparable"] && f.shadow.priorityTurns == 1, "tsumo priority and draw ID");
+    }
+    {
+        auto v = draw({27,27,27,27,9,11,13,15,17,18,20,22,24,26});
+        for (int t : {0,8,32})
+            v.melds[1].push_back({MeldKind::Ankan, {{t},{t},{t},{t}}});
+        v.doraIndicators = {33,33,33,33};
+        v.riichi[2] = true;
+        Fixture f;
+        auto j = f.run(v);
+        check(j["terminalKan"] && j["suukaikanPending"] && !j["continuationEvaluated"] &&
+              j["rinshanWinCopies"] == 0 && j["A_kan"] == 0 && j["L_kan"].get<double>() > 0 &&
+              j["V_ankan"] == -j["L_kan"].get<double>(), "abort precedes terminal, retains L");
+    }
+    {
+        auto v = draw({9,10,11,18,19,20,22,23,24,27,27,27,29});
+        auto s = legalStateFor(v);
+        sanma::ScoreContext sc;
+        sc.tsumo = true;
+        sc.doraIndicators = s.doraIndicators;
+        auto w = sanma::scoreHand(s.hand, {}, 29, sc);
+        check(w.win && !w.yakuman && detail::winPoints(s, 29, true, true) ==
+              sanma::paymentsFor(w.han+1, w.fu, true, true, 0).total, "rinshan extra han");
+        check(detail::winPoints(s, 28, true, true) == 0, "incomplete shape");
+        s = legalStateFor(draw({31,31,31,32,32,32,33,33,33,9,10,11,29}));
+        w = sanma::scoreHand(s.hand, {}, 29, sc);
+        check(w.yakuman && detail::winPoints(s, 29, true, true) == w.totalPoints,
+              "yakuman unchanged");
+    }
+    {
+        using namespace sanma;
+        const WindowContext window{DecisionWindow::KanResponse, 11, false, false, KanKind::Kakan};
+        for (int p : {1,2}) {
+            auto v = draw({9,10,19,20,21,23,24,25,29,29});
+            v.self = p;
+            v.hasDrawn = false;
+            v.drawn = {};
+            int t = p == 1 ? 17 : 0;
+            v.melds[p].push_back({MeldKind::Pon, {{t},{t},{t}}, 0, t});
+            auto s = legalStateFor(v);
+            check(!detail::winPoints(s, 11, false, false) &&
+                  isLegal(s, window, {LegalActionKind::Ron}) &&
+                  detail::winPoints(s, 11, false, true) == paymentsFor(1, 30, false, false, 0).total,
+                  "both opponents can ron with chankan alone");
+            ++s.ownDiscardCounts[11];
+            check(!isLegal(s, window, {LegalActionKind::Ron}), "furiten blocks chankan");
+        }
+    }
+    {
+        auto best = detail::bestAverage({9,10}, {{100,0},{60,60}}, {0.5,0.5}, {0,0});
+        check(best.tile == 10 && best.value() == 60, "maximize after averaging");
+    }
+    for (bool red : {false, true}) {
+        auto v = draw({13,9,10,11,19,20,21,23,24,25,29});
+        v.hand[0].red = red;
+        v.melds[0].push_back({MeldKind::Pon, {{13,!red},{13},{13}}, 1, 13});
+        v.drawable = red ? 4 : 3;
+        // River histories include called tiles. Use synthetic genbutsu
+        // histories only, without counting a fifth physical copy.
+        if (red) for (int p : {1,2}) ++v.discardCounts[p][13];
+        Fixture f;
+        auto j = f.run(v);
+        check(f.shadow.kakanShadowOk == 1 && j["meldCountAfter"] == 1 &&
+              j["redFivesAfter"] == 1 && j["redFives"] == 1 && j["closedRedsAfter"] == 0 &&
+              j["unseenTileAfter"] == 0 && j["rinshanWinCopies"] == 3, "red pon replacement");
+        const double p = j["chankanP"], c = j["chankanC"], after = j["V_kakanAfter"];
+        check(std::abs(j["V_kakan"].get<double>() + c - (1-p)*after) < 1e-8, "robbery first");
+        if (red) check(p == 0 && c == 0 && j["V_kakan"] == after, "safe declaration");
+        else check(p > 0 && c > 0, "nonzero declaration risk");
+    }
+    {
+        // A split fourth kan with a safe discard isolates the three
+        // rinshan-only wins. No delayed indicator can score here.
+        auto v = draw({17,9,10,11,19,20,21,23,24,25,29});
+        v.melds[0].push_back({MeldKind::Pon, {{17},{17},{17}}, 1, 17});
+        for (int t : {0,8,32})
+            v.melds[1].push_back({MeldKind::Ankan, {{t},{t},{t},{t}}});
+        v.doraIndicators = {33,33,33,33};
+        for (int p : {1,2}) {
+            v.rivers[p].push_back({9});
+            ++v.discardCounts[p][9];
+        }
+        Fixture f;
+        auto j = f.run(v);
+        check(j["rinshanWinCopies"] == 3 && std::abs(j["V_kakanAfter"].get<double>() *
+              j["unseenTotal"].get<int>() - 3 * sanma::paymentsFor(1,40,true,true,0).total) < 1e-8,
+              "kakan rinshan-only receipts");
+        v.rivers[1].push_back({17});
+        Fixture bad;
+        check(bad.run(v).contains("failure") && bad.shadow.kakanShadowFail == 1,
+              "fifth kakan copy rejected");
+    }
+    {
+        auto v = draw({17,9,10,11,19,20,21,23,24,25,29});
+        v.melds[0].push_back({MeldKind::Pon, {{17},{17},{17}}, 1, 17});
+        v.drawable = 2;
+        for (int p : {1,2}) {
+            v.riichi[p] = true;
+            v.passedAfterRiichi[p][17] = true;
+        }
+        // Only the final discard scores. Two equal hazards give
+        // (1-p)^2 = 1-0.18, with zero settlement against two riichis.
+        const double p = 1 - std::sqrt(1 - 0.18);
+        Fixture f;
+        auto j = f.run(v);
+        check(j["bestDiscard"] == 17 && std::abs(j["V_discard"].get<double>() -
+              p * sanma::paymentsFor(1,30,true,false,0).total) < 1e-8, "houtei only");
+        ++v.discardCounts[0][29];
+        Fixture blocked;
+        check(blocked.run(v)["V_discard"] == 0, "terminal river furiten");
+    }
+    {
+        // Green dragon pon, West tanki with three copies. Discarding
+        // the fourth dragon is safe and both opponents are tenpai.
+        auto v = draw({32,9,10,11,19,20,21,23,24,25,29});
+        v.melds[0].push_back({MeldKind::Pon, {{32},{32},{32}}, 1, 32});
+        for (int i : {1,2}) {
+            v.riichi[i] = true;
+            v.passedAfterRiichi[i][32] = true;
+        }
+        for (int remaining : {1,2}) {
+            v.drawable = remaining;
+            Fixture f;
+            auto j = f.run(v);
+            const double p = 1 - std::sqrt(1 - 0.18);
+            // The final discard adds one han. Subtract the first
+            // discard's receipts to recover the final winning mass.
+            const double first = remaining == 2 ? p : 0;
+            const double last = (j.at("A_discard").get<double>() -
+                first * sanma::paymentsFor(1,30,true,false,0).total) /
+                sanma::paymentsFor(2,30,true,false,0).total;
+            check(j["bestDiscard"] == 32 && j["L_discard"] == 0 &&
+                  std::abs(first + last - (remaining == 2 ? 0.18 : p)) < 1e-10,
+                  "capped ron mass per round");
+        }
+        // All three remaining West tiles are in opponents' rivers.
+        auto dry = v;
+        for (int i : {1,2,1}) {
+            dry.rivers[i].push_back({29});
+            ++dry.discardCounts[i][29];
+        }
+        Fixture formal;
+        auto settled = formal.run(dry);
+        check(settled["bestDiscard"] == 32 && settled["L_discard"] == 0 &&
+              settled["A_discard"] == 0, "river-exhausted wait settles as ready without ron");
+
+        // A 6p pon plus the last 6p leaves a self-exhausted tanki
+        // after discarding West. Keep West optimal despite the noten
+        // payment by making the alternative 6p expensive to discard.
+        auto exhausted = draw({14,9,10,11,19,20,21,23,24,25,29});
+        exhausted.melds[0].push_back({MeldKind::Pon, {{14},{14},{14}}, 1, 14});
+        exhausted.drawable = 2;
+        exhausted.honba = 15;
+        for (int i : {1,2}) {
+            exhausted.riichi[i] = true;
+            exhausted.passedAfterRiichi[i][29] = true;
+        }
+        ++exhausted.discardCounts[0][29]; // block ron after discarding 6p
+        Fixture empty;
+        auto j = empty.run(exhausted);
+        check(j["bestDiscard"] == 29 && j["L_discard"] == 0 && j["A_discard"] == -2000,
+              "self-exhausted wait settles as noten against two riichis");
     }
     std::cout << "kan shadow tests passed\n";
 }

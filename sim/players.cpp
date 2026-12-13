@@ -414,7 +414,7 @@ void logNuki(std::ostream& out, const View& v, const Counts& hand,
 
 bool chooseNukiEv(const View& v, const Counts& hand, const EvProfile& profile) {
     NukiGuardClass cls;
-    if (profile.pon && !v.melds[v.self].empty()) {
+    if (v.hasMelds()) {
         // Fixed sets rule out kokushi. The value estimator below is
         // closed-only, so the structural guard alone decides here.
         cls = fixedNukiGuard(hand, makeEvCtx(v, true))
@@ -510,6 +510,19 @@ int evTurnsAhead(const View& v) {
 }
 
 Action EvPlayer::onDraw(const View& v) {
+    if (!profile_.kanShadow || !v.hasDrawn) return onDrawInner(v);
+    try {
+        profile_.kanShadow->draw(v, makeEvCtx(v, true), profile_.params);
+        const Action action = onDrawInner(v);
+        profile_.kanShadow->commit(action);
+        return action;
+    } catch (...) {
+        profile_.kanShadow->clearPending();
+        throw;
+    }
+}
+
+Action EvPlayer::onDrawInner(const View& v) {
     const int pending = pendingDiscard_;
     pendingDiscard_ = -1;
     if (!v.hasDrawn) {
@@ -538,8 +551,10 @@ Action EvPlayer::onDraw(const View& v) {
         census_.executedTenpai += tenpaiAfterDiscard(state.hand, discard.tileType, ctx);
         return discard;
     }
-    if (profile_.kanShadow) profile_.kanShadow->draw(v, makeEvCtx(v, true), profile_.params);
-    const bool open = profile_.pon && !v.melds[v.self].empty();
+    // Before riichi the live policy can only acquire sets via pon.
+    // Ankan-only snapshots still need standard shape and a menzen scan.
+    const bool hasFixed = v.hasMelds();
+    const bool menzen = v.menzen();
     if ((profile_.pon || profile_.ponCensus) && !v.melds[v.self].empty()) {
         const auto state = legalStateFor(v);
         for (const auto& m : state.melds)
@@ -547,7 +562,11 @@ Action EvPlayer::onDraw(const View& v) {
                     {LegalActionKind::Kakan, m.tiles.front()}))
                 ++census_.kakanOpportunities;
     }
-    if (open ? isLegal(legalStateFor(v), {DecisionWindow::Draw}, {LegalActionKind::Tsumo})
+    // Live pre-riichi sets require pon enabled. Keep the old pon gate
+    // even for injected riichi states (phase5 OFF uses legacy tsumoWin).
+    // Only pre-riichi ankan-only snapshots need an extra fixed-set path.
+    const bool fixedTsumo = hasFixed && (profile_.pon || (!v.riichi[v.self] && menzen));
+    if (fixedTsumo ? isLegal(legalStateFor(v), {DecisionWindow::Draw}, {LegalActionKind::Tsumo})
              : policyTsumo(v, profile_.phase5)) {
         Action a;
         a.type = ActType::Tsumo;
@@ -581,8 +600,8 @@ Action EvPlayer::onDraw(const View& v) {
         a.type = ActType::Nuki;
         return a;
     }
-    const EvContext ectx = makeEvCtx(v, profile_.pon);
-    const EvContext* fixed = open ? &ectx : nullptr;
+    const EvContext ectx = makeEvCtx(v, profile_.pon || hasFixed);
+    const EvContext* fixed = hasFixed ? &ectx : nullptr;
     auto lossContext = [&](const PublicInfo& info, const Counts& visible) {
         int totalNuki = 0;
         for (int p = 0; p < 3; ++p) totalNuki += info.seats[p].nukiCount;
@@ -612,7 +631,7 @@ Action EvPlayer::onDraw(const View& v) {
                          {LegalActionKind::Discard, candidate.tile})) continue;
             Counts after = c;
             --after[candidate.tile];
-            candidate.kokushiBlocked = !open && kokushiRootScreenBlocks(after);
+            candidate.kokushiBlocked = !hasFixed && kokushiRootScreenBlocks(after);
             legal.push_back(candidate);
         }
         return selectPhase5Fallback(lossContext(info, visibleCounts(v)), legal,
@@ -816,7 +835,7 @@ Action EvPlayer::onDraw(const View& v) {
     // screened pick). Riichi candidates are tenpai discards, whose
     // resulting hands are never blocked (tenpai is never masked),
     // so the riichi scan itself is unchanged.
-    const DiscardEv& front = open ? evals.front() : evals[kokushiScreenPick(c, evals)];
+    const DiscardEv& front = hasFixed ? evals.front() : evals[kokushiScreenPick(c, evals)];
 
     // Defense D1 phase 4 (profile_.defense, default OFF): the
     // shared selector re-ranks the same evals by V = A - L, and
@@ -838,7 +857,7 @@ Action EvPlayer::onDraw(const View& v) {
         const auto lctx = lossContext(info, visible);
         SelectorInput sin;
         sin.loss = lctx;
-        if (open) sin.fixedMelds = static_cast<int>(ectx.melds.size());
+        if (hasFixed) sin.fixedMelds = static_cast<int>(ectx.melds.size());
         sin.a0Tile = front.tile;
         sin.cands.reserve(evals.size());
         for (size_t i = 0; i < evals.size(); ++i) {
@@ -865,7 +884,7 @@ Action EvPlayer::onDraw(const View& v) {
         defCounters_.addSelection(sel);
         RiichiScanResult scan;
         bool scanRan = false;
-        if (!open && !sel.fallback && v.scores[v.self] >= 1000 && v.drawable >= 3) {
+        if (menzen && !sel.fallback && v.scores[v.self] >= 1000 && v.drawable >= 3) {
             const LegalState state = legalStateFor(v);
             std::vector<RiichiCandidateEval> rc;
             for (size_t i = 0; i < evals.size(); ++i) {
@@ -892,6 +911,10 @@ Action EvPlayer::onDraw(const View& v) {
                 visAfter[evals[i].tile]++;
                 EvContext rctx = ectx;
                 rctx.ownDiscards[evals[i].tile]++;
+                if (hasFixed && rctx.closedReds[evals[i].tile] > after[evals[i].tile]) {
+                    --rctx.closedReds[evals[i].tile];
+                    --rctx.redFives;
+                }
                 rctx.riichi = true;
                 try {
                     const EvResult ri =
@@ -963,9 +986,10 @@ Action EvPlayer::onDraw(const View& v) {
     bool legacyReach = false;
     std::optional<Phase5Result> root;
     if (defOn && profile_.phase5 && rootInvalid) root = phase5Pick();
-    if (!open && v.scores[v.self] >= 1000 && v.drawable >= 3) {
+    if (menzen && v.scores[v.self] >= 1000 && v.drawable >= 3) {
         const int reachTurns = params.commonTurnEnabled
-                                   ? commonRootTurns(c, turns, params)
+                                   ? (hasFixed ? commonRootTurns(c, ectx, turns, params)
+                                               : commonRootTurns(c, turns, params))
                                    : turns;
         const LegalState state = legalStateFor(v);
         int bestReachTile = -1;
@@ -986,6 +1010,10 @@ Action EvPlayer::onDraw(const View& v) {
             // stamped from the candidate hand's waits).
             EvContext hctx = ectx;
             hctx.ownDiscards[e.tile]++;
+            if (hasFixed && hctx.closedReds[e.tile] > after[e.tile]) {
+                --hctx.closedReds[e.tile];
+                --hctx.redFives;
+            }
             try {
                 EvResult dama = evaluateRiichiHand(after, visAfter, hctx, reachTurns);
                 EvContext rctx = hctx;
@@ -1240,7 +1268,19 @@ bool EvPlayer::decidePon(const View& v, int discarder, PhysTile tile) {
 }
 
 Action EvPlayer::onDiscard(const View& v, int discarder, PhysTile tile, bool declaration) {
-    if (profile_.kanShadow) profile_.kanShadow->discard(v, discarder, tile, declaration);
+    if (!profile_.kanShadow) return onDiscardInner(v, discarder, tile);
+    try {
+        profile_.kanShadow->discard(v, discarder, tile, declaration);
+        const Action action = onDiscardInner(v, discarder, tile);
+        profile_.kanShadow->commit(action);
+        return action;
+    } catch (...) {
+        profile_.kanShadow->clearPending();
+        throw;
+    }
+}
+
+Action EvPlayer::onDiscardInner(const View& v, int discarder, PhysTile tile) {
     Action a;
     if (static_cast<int>(v.hand.size()) % 3 == 1) {
         const Counts closed = countsOf(v.hand);

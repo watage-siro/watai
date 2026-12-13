@@ -112,6 +112,8 @@ public:
     const PonCensusCounters& ponCensusCounters() const { return census_; }
 
 private:
+    Action onDrawInner(const View&);
+    Action onDiscardInner(const View&, int, PhysTile);
     PonCensusCounters census_;
     int pendingDiscard_ = -1;
     bool pendingTenpai_ = false; // valid only with pendingDiscard_

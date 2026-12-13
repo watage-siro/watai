@@ -521,6 +521,7 @@ int fixedUkeire(Counts c, const EvContext& ctx, Shanten sh) {
 }
 
 int rootUkeire(const Counts& c, const EvContext& ctx) {
+    // Structural gate: even ankan excludes special hands.
     if (ctx.melds.empty()) return ukeireFastImpl(c);
     return fixedUkeire(c, ctx, [&](const Counts& h) { return evShanten(h, ctx); });
 }
@@ -542,6 +543,7 @@ bool hasValuePotential(Counts h13, const EvContext& ctx) {
         else
             honors += h13[t];
     }
+    // Fixed sets exclude chiitoitsu, including its pair heuristic.
     if (ctx.melds.empty() && pairs >= 4) return true;
     for (int s = 0; s < 3; ++s)
         if (suitCount[s] + honors >= 9) return true;
@@ -592,7 +594,9 @@ public:
           memo_(sharedMemo ? *sharedMemo : *ownedMemo_),
           ownedScores_(sharedScores ? nullptr : std::make_unique<ScoreCaches>()),
           scores_(sharedScores ? *sharedScores : *ownedScores_) {
-        if (!ctx_.melds.empty()) ctx_.riichi = false;
+        // Ankan fixes structure but preserves menzen.
+        for (const auto& m : ctx_.melds)
+            if (m.kind != MeldKind::Ankan) ctx_.riichi = false;
         if (sharedMemo) memo_.resetForReuse();
         dealer_ = (ctx.seatWind == 27);
     }
@@ -627,11 +631,13 @@ public:
 
 private:
     int shantenOf(const Counts& c) {
+        // Structural gate: even ankan excludes special hands.
         if (ctx_.melds.empty()) return shantenFastGated(c);
         return evShanten(c, ctx_);
     }
 
     int ukeireFast(const Counts& c) {
+        // Structural gate: even ankan excludes special hands.
         if (ctx_.melds.empty()) return ukeireFastImpl(c);
         return fixedUkeire(c, ctx_, [&](const Counts& h) { return shantenOf(h); });
     }
@@ -831,21 +837,6 @@ private:
         return s;
     }
 
-    // How readily a tile type is discarded by the opponents
-    // (consult Q5): dora tiles and the red-five-carrying types are
-    // held onto, terminals/honors are cut early.
-    double tileOutFactor(int t) const {
-        for (int ind : ctx_.doraIndicators)
-            if (nextDoraTile(ind) == t) return params_.ronFactorDora;
-        if (t == 13 || t == 22) // 5p / 5s types carry the red fives
-            return params_.ronFactorDora;
-        if (t >= 27) return params_.ronFactorTerminalHonor;
-        const int rank = t % 9 + 1;
-        if (rank == 1 || rank == 9) return params_.ronFactorTerminalHonor;
-        if (rank == 2 || rank == 8) return params_.ronFactorEdge;
-        return params_.ronFactorMiddle;
-    }
-
     // Win aggregate at (hand, river): the pool is what remains
     // after the hand, the visible tiles and the path river, and
     // river furiten reads the real river (ctx_.ownDiscards) plus
@@ -910,7 +901,7 @@ private:
                     if (scr >= 0) {
                         const double pr =
                             std::min(params_.ronTileCap,
-                                     rem[t] * alpha * tileOutFactor(t));
+                                     rem[t] * alpha * ronTileOutFactor(t, ctx_.doraIndicators, params_));
                         rawQRon += pr;
                         rawARon += pr * scr;
                     }
@@ -1128,6 +1119,7 @@ private:
         // 3, 2026-12-08), computed once per state: the chiitoi and
         // standard shanten of this hand, and whether the chiitoi
         // gate is open with chiitoi driving the gated value.
+        // Fixed sets exclude chiitoitsu, including its pair heuristic.
         const bool pairHeavy = ctx_.melds.empty() && pairCount(hand) >= 4;
         const int chii0 = pairHeavy ? shantenChiitoi(hand) : 99;
         const int std0 = pairHeavy ? fastStandard(hand) : 99;
@@ -1273,6 +1265,7 @@ private:
             // decision layer, and unbounded application explodes
             // the state space.
             const int nBaseCand = nCand; // arbitration adds go past here
+            // Fixed sets exclude chiitoitsu, including its pair heuristic.
             if (ctx_.melds.empty() && pairCount(h14) >= 4 && rootTurns_ - turns <= 1) {
                 int minStd = kTileTypes;
                 int std13[kTileTypes];
@@ -1403,6 +1396,22 @@ private:
 
 } // namespace
 
+// How readily a tile type is discarded by the opponents
+// (consult Q5): dora tiles and the red-five-carrying types are
+// held onto, terminals/honors are cut early.
+double ronTileOutFactor(int t, const std::vector<int>& indicators, const EvParams& params) {
+    for (int ind : indicators)
+        if (nextDoraTile(ind) == t) return params.ronFactorDora;
+    if (t == 13 || t == 22) // 5p / 5s types carry the red fives
+        return params.ronFactorDora;
+    if (t >= 27) return params.ronFactorTerminalHonor;
+    const int rank = t % 9 + 1;
+    if (rank == 1 || rank == 9) return params.ronFactorTerminalHonor;
+    if (rank == 2 || rank == 8) return params.ronFactorEdge;
+    return params.ronFactorMiddle;
+}
+
+
 int evUkeireTotal(const Counts& c, const EvContext& ctx) {
     return rootUkeire(c, ctx);
 }
@@ -1485,6 +1494,7 @@ int shantenFastGated(const Counts& c) {
 }
 
 int evShanten(const Counts& hand, const EvContext& ctx) {
+    // Structural gate: even ankan excludes special hands.
     if (ctx.melds.empty()) return shantenFastGated(hand);
     validateMelds(ctx);
     return shantenStandardFastFor(hand, 4 - static_cast<int>(ctx.melds.size()));

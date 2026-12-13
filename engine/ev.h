@@ -129,6 +129,9 @@ struct EvParams {
     bool tierCapsEnabled = true;
 };
 
+// Shared by the DP and the shadow's last opponent discards.
+double ronTileOutFactor(int tile, const std::vector<int>& indicators, const EvParams& params);
+
 struct EvContext {
     int seatWind = 27;  // tile index: 27=E (dealer), 28=S, 29=W
     int roundWind = 27; // tile index
@@ -163,8 +166,8 @@ struct EvContext {
     // hand is closed only: 3n+1 or 3n+2, n = 4 - melds.size().
     // redFives counts closed + melds (including called reds). visible
     // already includes every meld tile once. Never add them again.
-    // Any meld forces standard shanten and disables riichi, even ankan
-    // alone (C1 limitation). More than four throws std::invalid_argument.
+    // Any fixed set forces standard shanten. Only open sets disable
+    // riichi. More than four throws std::invalid_argument.
     std::vector<Meld> melds;
     // Red copies by type in the closed tiles only. Supply for melded
     // discard roots so a forced red discard reduces redFives.
