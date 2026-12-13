@@ -34,6 +34,7 @@ struct KyokuOutcome {
     int paoU03Determinations = 0;
     int u07 = 0; // Kan completed with delayed dora pending
     int paoSettlements = 0;
+    uint64_t wallHash = 0; // initial wall, never exposed to players or mjai logs
     std::array<int, 3> nagashiDeltas(int dealer) const;
 };
 

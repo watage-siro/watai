@@ -549,13 +549,15 @@ int ponTurns(const View& v, const Counts& after, const EvContext& pon,
 
 PonValue bestPonDiscard(const View& v, const PublicInfo& info, const Counts& after,
                         const Counts& exposed, const EvContext& pon,
-                        const EvParams& p, int turns, int called) {
+                        const EvParams& p, int turns, int called,
+                        std::vector<int>* candidates = nullptr) {
     PonValue b;
     bool invalid = false;
     auto ds = evaluateDiscardsEv(after, exposed, pon, p, turns, nullptr, nullptr, &invalid);
     if (invalid) throw std::runtime_error("invalid pon root");
     for (const auto& e : ds) {
         if (e.tile == called) continue;
+        if (candidates) candidates->push_back(e.tile);
         checkPonEv(e);
         const double l = ponLoss(v, info, exposed, after, e.tile);
         if (!std::isfinite(e.ev - l)) throw std::runtime_error("nonfinite pon");
@@ -1174,8 +1176,8 @@ bool EvPlayer::decidePon(const View& v, int discarder, PhysTile tile) {
         j[key] = nullptr;
 
     auto p = profile_.params;
-    auto evaluatePon = [&](int T) {
-        return bestPonDiscard(v, info, after, exposed, pon, p, T, t);
+    auto evaluatePon = [&](int T, std::vector<int>* candidates = nullptr) {
+        return bestPonDiscard(v, info, after, exposed, pon, p, T, t, candidates);
     };
     int turns = 0;
     double stay = 0;
@@ -1186,13 +1188,19 @@ bool EvPlayer::decidePon(const View& v, int discarder, PhysTile tile) {
             turns = ponTurns(v, after, pon, p, t);
             j["T"] = turns;
             auto phase = Clock::now();
-            const auto b = evaluatePon(turns);
+            std::vector<int> candidates;
+            const auto b = evaluatePon(turns, profile_.ponLogOut ? &candidates : nullptr);
             const double ponMs = ms(phase);
             j["ponMs"] = ponMs;
             census_.ponMs += ponMs;
             phase = Clock::now();
             const auto passValue = evaluateHand(hand, pub, pass, p, turns);
             const double passMs = ms(phase);
+            if (profile_.ponLogOut) {
+                j.update(Json{{"ponMelds", pon.melds.size()}, {"passRiichi", pass.riichi},
+                              {"ponRiichi", pon.riichi}, {"discardCandidates", candidates},
+                              {"ponClosedCalledReds", pon.closedReds[t]}});
+            }
             j["passMs"] = passMs;
             census_.passMs += passMs;
             checkPonEv(passValue);
