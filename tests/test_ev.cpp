@@ -9,6 +9,7 @@
 #include <cmath>
 #include <iostream>
 #include <limits>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -1626,6 +1627,103 @@ int main() {
               !kyushuKyuhaiPolicy(hand({"1m", "9m", "1p", "9p", "1s", "9s",
                                         "E", "S", "2p", "4p", "6p", "3s",
                                         "7s", "8s"})));
+    }
+
+    {
+        auto pon = [](int t) { return Meld{MeldKind::Pon, {t, t, t}}; };
+        auto vis = [](int t) { Counts v{}; v[t] = 3; return v; };
+        EvContext c = ctx(false);
+        c.melds = {pon(31)};
+        Counts h = hand({"1p","2p","3p","4p","5p","6p","7s","8s","9s","W"});
+        ScoreContext sc;
+        sc.seatWind = c.seatWind;
+        sc.tsumo = true;
+        auto score = [&] { return scoreHand(h, c.melds, 29, sc); };
+        auto run = [&](const EvParams& p) {
+            return evaluateHand(h, vis(c.melds.front().tiles.front()), c, p, 1);
+        };
+        const auto a = run(params);
+        const auto ron = run(EvParams{});
+        check("pon: yakuhai tanki", a.ev > 0 && ron.winProbRon > 0 &&
+              near(a.ev / a.winProb, score().totalPoints, 1e-8));
+        check("pon: visible exactly once", near(a.winProb, 3.0 / 95, 1e-12));
+        c.ownDiscards[29] = 1;
+        auto f = run(EvParams{});
+        check("pon: furiten", f.winProbRon == 0 && f.winProbTsumo > 0);
+        c.ownDiscards = {};
+        c.melds = {pon(13)};
+        c.riichi = true;
+        auto b = run(EvParams{});
+        check("pon: no yaku even with riichi flag", !score().win && !b.ev &&
+              !b.winProb && !b.winProbRon);
+        c.riichi = false;
+        auto b2 = run(EvParams{});
+        c.melds = {pon(31)};
+        check("pon: isolated score caches", b.ev == b2.ev && ron.ev == run(EvParams{}).ev);
+        auto two = c;
+        two.melds.push_back(pon(32));
+        check("two pons: 123p 123s W is tanki tenpai",
+              evShanten(hand({"1p","2p","3p","1s","2s","3s","W"}), two) == 0);
+        const Counts root = hand({"1p","2p","3p","7p","8p","9p","1s","2s","3s","W","5s"});
+        auto redCtx = c;
+        redCtx.redFives = redCtx.closedReds[22] = 1;
+        auto normal = evaluateDiscardsEv(root, vis(31), c, params, 1);
+        auto aka = evaluateDiscardsEv(root, vis(31), redCtx, params, 1);
+        auto five = findEv(aka, 22), west = findEv(aka, 29);
+        check("pon: forced red discard removes bonus", five && findEv(normal, 22) &&
+              five->ev > 0 && five->ev == findEv(normal, 22)->ev);
+        check("pon: ordinary discard retains bonus", west && findEv(normal, 29) &&
+              west->ev > findEv(normal, 29)->ev);
+        auto horizon = params;
+        horizon.commonTurnEnabled = true;
+        check("pon: forbidden discard cannot set horizon",
+              commonRootTurns(hand({"W","W"}), c, 10, horizon, 29) == -1);
+        Counts d = h;
+        d[0]++;
+        std::array<int, kTileTypes> eff;
+        auto start = std::chrono::steady_clock::now();
+        auto ds = evaluateDiscardsEv(d, vis(31), c, EvParams{}, 4, nullptr, &eff);
+        std::cout << "TIME pon 11 tiles, T=4: "
+                  << elapsedMs(start, std::chrono::steady_clock::now()) << " ms\n";
+        check("pon: candidates and horizon", ds.size() == 11 &&
+              std::all_of(ds.begin(), ds.end(), [&](auto x) { return eff[x.tile] > 0; }) &&
+              (ds.front().tile == 0 || ds.front().tile == 29));
+        c.melds = {pon(13)};
+        Counts split = hand({"3p","4p","1s","2s","3s","4s","5s","6s","7s","8s","9s"});
+        Counts merged = split;
+        merged[13] += 3;
+        check("pon: fixed set cannot supply 345p and 55p",
+              shantenStandard(merged) == -1 && evShanten(split, c) >= 0);
+        for (Counts x : {split, h, hand({"E","E","S","S","W","W","N","N","1m","1m"}),
+                         hand({"1m","9m","1p","9p","1s","9s","E","S","W","N"})})
+            check("pon: standard only", evShanten(x, c) == shantenStandardFor(x, 3));
+        h = hand({"1p","2p","3p","6p","7p","8p","7p","8p","9p","W"});
+        auto plain = run(params);
+        auto openScore = score();
+        c.redFives = sc.redFives = 1;
+        auto red = run(params);
+        auto redScore = score();
+        check("pon: red score", red.ev > plain.ev && near(red.ev - plain.ev,
+              (redScore.totalPoints - openScore.totalPoints) * 3.0 / 95, 1e-9));
+        auto again = run(params);
+        c.redFives = sc.redFives = 0;
+        check("pon: red isolation", again.ev == red.ev && run(params).ev == plain.ev);
+        h[13] += 3;
+        c.melds.clear();
+        auto closed = evaluateHand(h, zero, c, params, 1);
+        auto closedScore = score();
+        auto honitsu = [](const ScoreResult& r) {
+            for (auto& y : r.yaku) if (y.name == "honitsu") return y.han;
+            return 0;
+        };
+        check("pon: honitsu reduction", honitsu(openScore) == 2 && honitsu(closedScore) == 3 &&
+              near(plain.ev / plain.winProb, openScore.totalPoints, 1e-8) &&
+              near(closed.ev / closed.winProb, closedScore.totalPoints, 1e-8));
+        c.melds.assign(5, pon(31));
+        bool threw = false;
+        try { evaluateHand(h, zero, c, params, 1); }
+        catch (const std::invalid_argument&) { threw = true; }
+        check("pon: reject five melds", threw);
     }
 
     // ---- Timing (printed, not asserted) -------------------------------

@@ -134,7 +134,7 @@ struct EvContext {
     int roundWind = 27; // tile index
     std::vector<int> doraIndicators; // tile indices
     int nukidora = 0; // nukied Norths (each is 1 dora)
-    int redFives = 0; // red fives in the initial hand (kept fixed, v1)
+    int redFives = 0; // total reds in closed tiles and melds
     // Riichi mode: the hand is (or becomes, after the evaluated
     // discard) riichi-locked: tsumogiri only, wins scored with
     // riichi + ippatsu/ura expectation (EvParams).
@@ -160,7 +160,18 @@ struct EvContext {
     // a transition out of a state reached at depth d of an
     // evaluation sits at absolute turn junme + d.
     int junme = 0;
+    // hand is closed only: 3n+1 or 3n+2, n = 4 - melds.size().
+    // redFives counts closed + melds (including called reds). visible
+    // already includes every meld tile once. Never add them again.
+    // Any meld forces standard shanten and disables riichi, even ankan
+    // alone (C1 limitation). More than four throws std::invalid_argument.
+    std::vector<Meld> melds;
+    // Red copies by type in the closed tiles only. Supply for melded
+    // discard roots so a forced red discard reduces redFives.
+    Counts closedReds{};
 };
+
+int evShanten(const Counts& hand, const EvContext& ctx);
 
 struct EvResult {
     double ev = 0.0;      // expected points won within T draws
@@ -263,6 +274,9 @@ EvResult evaluateHand(const Counts& hand, const Counts& visible,
 // Otherwise its span is at least one, and the two isolated tiles add
 // gaps of at least three each, exceeding the total available span of six.
 int commonRootTurns(const Counts& hand, int turns, const EvParams& params);
+// excludeTile omits a forbidden discard (kuikae) from horizon selection.
+int commonRootTurns(const Counts& hand, const EvContext& ctx, int turns,
+                    const EvParams& params, int excludeTile = -1);
 
 // Latency metadata. minSh and commonTurns are the minimum discard
 // shanten and the shared horizon reported by evaluateDiscardsEv.

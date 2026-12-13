@@ -5,6 +5,8 @@
 #include <chrono>
 #include <cmath>
 #include <numeric>
+#include <stdexcept>
+#include <nlohmann/json.hpp>
 
 #include "legal.h"
 #include "nuki_value.h"
@@ -981,7 +983,253 @@ Action EvPlayer::onDraw(const View& v) {
     return recordAction(legacy);
 }
 
-Action EvPlayer::onDiscard(const View& v, int, PhysTile tile, bool) {
+void EvPlayer::recordPon(const View& v, int discarder, PhysTile tile) {
+    using Clock = std::chrono::steady_clock;
+    using Json = nlohmann::json;
+    const auto start = Clock::now();
+    auto ms = [](Clock::time_point t) {
+        return std::chrono::duration<double, std::milli>(Clock::now() - t).count();
+    };
+    ++census_.opportunities;
+    const int t = tile.type;
+    auto pass = makeEvCtx(v);
+    pass.melds = toScoreMelds(v.melds[v.self]);
+    for (auto x : v.hand) if (x.red) ++pass.closedReds[x.type];
+    auto pon = pass;
+    pon.melds.push_back({MeldKind::Pon, {t, t, t}});
+    pon.redFives += tile.red;
+    // Approximate release on changed waits. The engine's retainPonWaits
+    // preserves missed tiles still waited on, but View lacks that set.
+    pon.furiten = false;
+    const Counts hand = countsOf(v.hand), pub = visibleCounts(v);
+    Counts after = hand, exposed = pub;
+    after[t] -= 2;
+    exposed[t] += 2; // called tile already in river
+    const int reds = pass.closedReds[t];
+    // Kuikae forbids discarding t immediately. Consumption thus changes
+    // neither A (same total reds) nor L (type only) for any legal discard.
+    // Future red discards are outside the DP approximation.
+    std::vector<int> choices;
+    for (int r = std::max(0, 2 - hand[t] + reds); r <= std::min(2, reds); ++r)
+        choices.push_back(r);
+    pon.closedReds[t] -= choices.front();
+    const int before = evShanten(hand, pass);
+    int bestSh = 99;
+    for (int d = 0; d < kTileTypes; ++d) {
+        if (d == t || !after[d]) continue;
+        --after[d];
+        bestSh = std::min(bestSh, evShanten(after, pon));
+        ++after[d];
+    }
+    const bool yakuhai = t >= 31 || t == pass.seatWind || t == pass.roundWind;
+    const bool filter = bestSh <= 2 || yakuhai;
+    census_.ponTenpai += bestSh == 0;
+    census_.filterPass += filter;
+    const auto info = publicInfoOf(v);
+    int rank = 1, threats = 0, dora = 0;
+    double pi = 0;
+    for (int i = 0; i < 3; ++i) if (i != v.self) {
+        // Ties go to the lower seat index.
+        rank += v.scores[i] > v.scores[v.self] ||
+                (v.scores[i] == v.scores[v.self] && i < v.self);
+        const auto& opp = info.seats[i];
+        threats += defenseThreat(opp);
+        pi = std::max(pi, tenpaiProb(opp, v.drawable, opp.draws));
+    }
+    const Counts full = fullCounts(v.hand, v.melds[v.self]);
+    bool doraPon = false;
+    for (int ind : v.doraIndicators) {
+        int x = scoreDoraTile(ind);
+        dora += full[x];
+        doraPon |= x == t;
+    }
+    Json j = {{"junme", pass.junme}, {"drawable", v.drawable}, {"seat", v.self},
+        {"discarder", discarder}, {"dealer", v.dealer}, {"ponTile", t}, {"ponRed", tile.red},
+        {"shantenBefore", before}, {"minShantenAfter", bestSh}, {"ponTenpai", bestSh == 0},
+        {"yakuhaiPon", yakuhai}, {"doraPon", doraPon}, {"ownDora", dora},
+        {"redFives", pass.redFives}, {"ponRedFives", pon.redFives}, {"nuki", v.nuki},
+        {"threats", threats}, {"opponentPressure", pass.opponentPressure}, {"maxPi", pi},
+        {"scores", v.scores}, {"rank", rank}, {"existingMelds", pass.melds.size()},
+        {"consumeRedCandidates", choices}, {"chosenConsumeRed", choices.front()},
+        {"filterPass", filter}, {"filterReason", bestSh == 0 ? "tenpai" :
+            bestSh <= 2 ? "near" : yakuhai ? "yakuhai" : "far"},
+        {"tempFuriten", v.selfTempFuriten}, {"margin", 0},
+        {"nextLMethod", "minimum over current closed tile types"}};
+    for (auto key : {"V_pon", "V_pass", "diff", "wouldPon", "discard", "A", "L",
+                     "nextL", "nextTile", "T", "V_pon_T1", "diff_T1",
+                     "riichiA", "riichiWinProb", "riichi1A", "riichi1Prob", "riichi1CondA",
+                     "riichi1Method", "ponMs", "passMs", "evalMs", "sensitivityMs",
+                     "evalOk", "failure", "sensitivityFailure", "nextLFailure", "riichiFailure"})
+        j[key] = nullptr;
+
+    const int nuki = std::accumulate(v.nuki.begin(), v.nuki.end(), 0);
+    auto loss = [&](const Counts& visible, const Counts& closed, int d) {
+        LossContext l{&info, v.self, v.dealer, visible, closed, v.drawable, v.honba,
+                      publicDoraBand(visible, v.doraIndicators, nuki)};
+        auto r = evaluateDiscardRisk(l, d);
+        if (!r.valid || !std::isfinite(r.L)) throw std::runtime_error("invalid L");
+        return r.L;
+    };
+    auto finite = [](const auto& e) {
+        if (!std::isfinite(e.ev) || !std::isfinite(e.winProb) ||
+            !std::isfinite(e.winProbRon) || !std::isfinite(e.winProbTsumo))
+            throw std::runtime_error("nonfinite EV");
+    };
+    auto p = profile_.params;
+    struct PonValue {
+        int d = -1;
+        double a = 0, l = 0, call = 0;
+    };
+    auto evaluatePon = [&](int T) {
+        PonValue b;
+        bool invalid = false;
+        auto ds = evaluateDiscardsEv(after, exposed, pon, p, T, nullptr, nullptr, &invalid);
+        if (invalid) throw std::runtime_error("invalid pon root");
+        for (const auto& e : ds) {
+            if (e.tile == t) continue;
+            finite(e);
+            const double l = loss(exposed, after, e.tile);
+            if (b.d < 0 || e.ev - l > b.call)
+                b = {e.tile, e.ev, l, e.ev - l};
+        }
+        if (b.d < 0) throw std::runtime_error("no discard");
+        return b;
+    };
+    int turns = 0;
+    double stay = 0;
+    bool ok = false;
+    if (filter) {
+        const auto mainStart = Clock::now();
+        try {
+            turns = evTurnsAhead(v);
+            int common = commonRootTurns(after, pon, turns, p, t);
+            if (common >= 0) turns = common;
+            j["T"] = turns;
+            // Apply both caps just once, before evaluating either branch.
+            p.tierCapsEnabled = p.commonTurnCapEnabled = false;
+            auto phase = Clock::now();
+            const auto b = evaluatePon(turns);
+            const double ponMs = ms(phase);
+            j["ponMs"] = ponMs;
+            census_.ponMs += ponMs;
+            phase = Clock::now();
+            const auto passValue = evaluateHand(hand, pub, pass, p, turns);
+            const double passMs = ms(phase);
+            j["passMs"] = passMs;
+            census_.passMs += passMs;
+            finite(passValue);
+            stay = passValue.ev;
+            const double diff = b.call - stay; // raw points, full L, zero margin
+            if (!std::isfinite(diff)) throw std::runtime_error("nonfinite diff");
+            j.update(Json{{"V_pon", b.call}, {"V_pass", stay}, {"diff", diff},
+                          {"discard", b.d}, {"A", b.a}, {"L", b.l}, {"wouldPon", diff > 0}});
+            ok = true;
+            ++census_.evalOk;
+            census_.wouldPon += diff > 0;
+            census_.wouldPonTenpai += diff > 0 && bestSh == 0;
+        } catch (const std::exception& e) {
+            j["failure"] = e.what();
+            ++census_.evalFail;
+        }
+        j["evalOk"] = ok;
+        const double elapsed = ms(mainStart);
+        j["evalMs"] = elapsed;
+        census_.evalMs += elapsed;
+    }
+
+    const auto auxStart = Clock::now();
+    if (ok && turns >= 2) {
+        ++census_.sensitivityAttempts;
+        try {
+            const double call = evaluatePon(turns - 1).call;
+            if (!std::isfinite(call - stay)) throw std::runtime_error("nonfinite diff");
+            j["V_pon_T1"] = call;
+            j["diff_T1"] = call - stay;
+        } catch (const std::exception& e) {
+            j["sensitivityFailure"] = e.what();
+        }
+        const double elapsed = ms(auxStart);
+        j["sensitivityMs"] = elapsed;
+        census_.sensitivityMs += elapsed;
+    }
+    try {
+        double minL = 0;
+        int next = -1;
+        for (int d = 0; d < kTileTypes; ++d) if (hand[d]) {
+            double l = loss(pub, hand, d);
+            if (next < 0 || l < minL) { next = d; minL = l; }
+        }
+        if (next < 0) throw std::runtime_error("no next discard");
+        j["nextTile"] = next;
+        j["nextL"] = minL;
+    } catch (const std::exception& e) {
+        j["nextLFailure"] = e.what();
+    }
+    if (ok && pass.melds.empty() && (before == 0 || (before == 1 && turns >= 2))) {
+        try {
+            auto reach = pass;
+            reach.riichi = true;
+            if (!std::isfinite(p.ippatsuProb + p.uraDoraExpected))
+                throw std::runtime_error("invalid riichi bonus");
+            if (before == 0) {
+                auto r = evaluateHand(hand, pub, reach, p, turns);
+                finite(r);
+                j["riichiA"] = r.ev;
+                j["riichiWinProb"] = r.winProb;
+            } else {
+                j["riichi1Method"] = "next draw best tenpai riichi A at T-1 and junme+1, zero on miss, "
+                                     "no riichi deposit or declaration discard L deducted";
+                int pool = 0, hits = 0;
+                double weighted = 0;
+                for (int x = 0; x < kTileTypes; ++x) {
+                    const int rem = 4 - hand[x] - pub[x];
+                    if (isSanmaPhantom(x) || rem <= 0) continue;
+                    pool += rem;
+                    Counts drawn = hand;
+                    ++drawn[x];
+                    bool hit = false;
+                    double best = 0;
+                    for (int d = 0; d < kTileTypes; ++d) {
+                        if (!drawn[d]) continue;
+                        Counts closed = drawn;
+                        --closed[d];
+                        if (evShanten(closed, reach) != 0) continue;
+                        Counts visible = pub;
+                        ++visible[d];
+                        auto ctx = reach;
+                        ++ctx.junme;
+                        ++ctx.ownDiscards[d];
+                        auto r = evaluateHand(closed, visible, ctx, p, turns - 1);
+                        finite(r);
+                        if (!hit || r.ev > best) best = r.ev;
+                        hit = true;
+                    }
+                    if (hit) hits += rem;
+                    weighted += rem * best;
+                }
+                if (!pool) throw std::runtime_error("empty draw pool");
+                if (!std::isfinite(weighted)) throw std::runtime_error("nonfinite riichi A");
+                const double prob = double(hits) / pool;
+                const double a = weighted / pool;
+                j["riichi1Prob"] = prob;
+                j["riichi1A"] = a;
+                if (hits) j["riichi1CondA"] = a / prob;
+            }
+        } catch (const std::exception& e) {
+            j["riichiFailure"] = e.what();
+        }
+    }
+    const double auxMs = ms(auxStart);
+    j["auxMs"] = auxMs;
+    census_.auxMs += auxMs;
+    const double elapsed = ms(start);
+    j["totalMs"] = elapsed;
+    census_.totalMs += elapsed;
+    census_.maxMs = std::max(census_.maxMs, elapsed);
+    if (profile_.ponCensusOut) *profile_.ponCensusOut << j.dump() << '\n';
+}
+
+Action EvPlayer::onDiscard(const View& v, int discarder, PhysTile tile, bool) {
     Action a;
     if (static_cast<int>(v.hand.size()) % 3 == 1) {
         const Counts closed = countsOf(v.hand);
@@ -990,6 +1238,10 @@ Action EvPlayer::onDiscard(const View& v, int, PhysTile tile, bool) {
             legalRonDiscard(v, tile))
             a.type = ActType::Ron;
     }
+    if (profile_.ponCensus && a.type != ActType::Ron &&
+        isLegal(legalStateFor(v), {DecisionWindow::DiscardResponse, tile.type, tile.red},
+                {LegalActionKind::Pon}))
+        recordPon(v, discarder, tile);
     return a;
 }
 

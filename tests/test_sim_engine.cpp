@@ -6584,6 +6584,111 @@ static void testExhaustiveNorthTanki() {
     }
 }
 
+static void testPonCensus() {
+    View v;
+    v.drawable = 6;
+    v.scores.fill(35000);
+    auto setup = [&](int t, std::initializer_list<int> tiles) {
+        v.hand.clear();
+        for (int x : tiles) v.hand.push_back({x, false});
+        v.rivers[1] = {{t, false}};
+        v.discardCounts[1] = {};
+        v.discardCounts[1][t] = 1;
+    };
+    setup(31, {31,31,9,10,11,12,13,14,18,19,20,29,0});
+    std::ostringstream out;
+    auto p = evSimProfile();
+    p.ponCensusOut = &out;
+    EvPlayer off(p);
+    check("pon census off", off.onDiscard(v, 1, {31,false}, false).type == ActType::Pass &&
+          off.ponCensusCounters().opportunities == 0 && out.str().empty());
+    p.ponCensus = true;
+    EvPlayer on(p);
+    auto act = on.onDiscard(v, 1, {31,false}, false);
+    auto rows = parseLog(out.str());
+    const auto& c = on.ponCensusCounters();
+    check("pon census pass", act.type == ActType::Pass && rows.size() == 1 &&
+          c.opportunities == 1 && c.filterPass == 1 && c.evalOk == 1 &&
+          rows[0]["ponTenpai"] == true && rows[0]["T"] == 2 && rows[0]["diff_T1"].is_number());
+    const auto& row = rows.at(0);
+    auto value = [&](const char* key) { return row.at(key).get<double>(); };
+    check("pon census values", value("V_pon") == value("A") - value("L") &&
+          value("diff") == value("V_pon") - value("V_pass") &&
+          value("diff_T1") == value("V_pon_T1") - value("V_pass") &&
+          !row.contains("V_pass_T1") && c.sensitivityAttempts == 1);
+    // Only the last white and three each of W and 1m reach tenpai.
+    check("pon census one-shanten reach", row.at("shantenBefore") == 1 &&
+          value("riichi1A") > 0 && value("riichi1Prob") == 7.0 / 94 &&
+          value("riichi1CondA") == value("riichi1A") / value("riichi1Prob"));
+    {
+        View boundary = v;
+        boundary.ownDraws = 6;
+        boundary.drawable = 9; // T=3 leaves two rounds, so the first discount matters.
+        std::ostringstream log;
+        auto profile = p;
+        profile.ponCensusOut = &log;
+        profile.params.gammaLateFromTurn = 7;
+        EvPlayer probe(profile);
+        probe.onDiscard(boundary, 1, {31,false}, false);
+        const auto sample = parseLog(log.str()).at(0);
+        const double actual = sample.at("riichi1A").get<double>();
+        auto expected = [&](int junme) {
+            auto reachA = [&](int draw, int discard) {
+                Counts closed = countsOf(boundary.hand), visible{};
+                ++closed[draw];
+                --closed[discard];
+                ++visible[31]; // Opponent's white.
+                ++visible[discard];
+                sanma::EvContext ctx;
+                ctx.seatWind = boundary.seatWind();
+                ctx.roundWind = boundary.roundWind;
+                ctx.riichi = true;
+                ctx.junme = junme;
+                ++ctx.ownDiscards[discard];
+                return sanma::evaluateHand(closed, visible, ctx, profile.params, 2).ev;
+            };
+            // Pair either singleton, or complete white and choose the better tanki.
+            return (3 * reachA(0, 29) + 3 * reachA(29, 0) +
+                    std::max(reachA(31, 0), reachA(31, 29))) / 94.0;
+        };
+        check("pon census riichi discount after draw 6->7", sample.at("T") == 3 &&
+              std::abs(actual - expected(7)) < 1e-9 && std::abs(actual - expected(6)) > 1e-9);
+    }
+    auto broken = p;
+    std::ostringstream aux;
+    broken.ponCensusOut = &aux;
+    broken.params.ippatsuProb = std::numeric_limits<double>::quiet_NaN();
+    EvPlayer shadow(broken);
+    shadow.onDiscard(v, 1, {31,false}, false);
+    const auto failed = parseLog(aux.str()).at(0);
+    const auto& counters = shadow.ponCensusCounters();
+    check("pon census isolated riichi failure", failed.at("riichiFailure").is_string() &&
+          failed.at("evalOk") == true && failed.at("wouldPon") == row.at("wouldPon") &&
+          failed.at("diff") == row.at("diff") && failed.at("nextL").is_number() &&
+          failed.at("diff_T1") == row.at("diff_T1") && counters.evalOk == 1 &&
+          counters.evalFail == 0 && counters.wouldPon == c.wouldPon);
+    setup(13, {13,13,13,0,8,9,17,18,26,27,28,29,31});
+    v.hand[0].red = true;
+    act = on.onDiscard(v, 1, {13,false}, false);
+    rows = parseLog(out.str());
+    check("pon census far", act.type == ActType::Pass && rows.size() == 2 &&
+          c.opportunities == 2 && c.filterPass == 1 && rows[1]["filterPass"] == false &&
+          rows[1]["V_pon"].is_null() && rows[1]["V_pass"].is_null() &&
+          rows[1]["nextL"].is_number() && rows[1]["nextLFailure"].is_null() &&
+          rows[1]["consumeRedCandidates"] == json::array({0,1}));
+    setup(31, {31,31,9,10,11,12,13,14,18,19,20,29,29});
+    check("pon census ron priority", on.onDiscard(v, 1, {31,false}, false).type == ActType::Ron &&
+          c.opportunities == 2 && parseLog(out.str()).size() == 2);
+    setup(31, {31,31,9,10,11,12,13,14,18,19,20,29,0});
+    v.honba = -1;
+    act = on.onDiscard(v, 1, {31,false}, false);
+    rows = parseLog(out.str());
+    check("pon census invalid loss", act.type == ActType::Pass && c.evalFail == 1 &&
+          c.filterPass == c.evalOk + c.evalFail && rows.size() == 3 &&
+          rows[2].at("wouldPon").is_null() && rows[2]["failure"].is_string() &&
+          rows[2]["V_pon"].is_null());
+}
+
 int main() {
     // SIM_TEST_ONLY=D (etc.) runs a single scenario group; a
     // diagnostic aid, unset in normal `make test` runs.
@@ -6677,6 +6782,7 @@ int main() {
     }
     if (want("Y")) testSituationalNukiStacking();
     if (want("Z")) testDefenseWiring();
+    if (want("AB")) testPonCensus();
     if (want("AA")) {
         testRiichiDepositRonVoided();
         testRiichiDepositAcceptedOnPass();

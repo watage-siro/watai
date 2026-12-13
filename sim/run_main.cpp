@@ -15,6 +15,7 @@
 //   --defense-trace PATH   write JSONL defense decision traces
 //                          (implies --ev-defense)
 //   --ev-[no-]nuki-value   early structural nuki estimator (default ON)
+//   --pon-census PATH      shadow legal pon opportunities on the EV seat
 //   --nuki-log PATH        log EV nuki decisions without changing policy
 //   --ev-latency-log PATH  write JSONL latency for root EV decisions
 //   --ev-common-turn-cap                  enable root cap (default ON)
@@ -124,6 +125,7 @@ int main(int argc, char** argv) {
     std::string logPath;
     std::string tracePath;
     bool nukiValue = EvProfile{}.nukiValue;
+    std::string ponPath;
     std::string nukiPath;
     std::string evLatencyPath;
     for (int i = 1; i < argc; ++i) {
@@ -165,6 +167,13 @@ int main(int argc, char** argv) {
             nukiValue = true;
         else if (!std::strcmp(argv[i], "--ev-no-nuki-value"))
             nukiValue = false;
+        else if (!std::strcmp(argv[i], "--pon-census")) {
+            if (i + 1 == argc || argv[i + 1][0] == '\0') {
+                std::fprintf(stderr, "--pon-census requires a path\n");
+                return 2;
+            }
+            ponPath = argv[++i];
+        }
         else if (!std::strcmp(argv[i], "--nuki-log")) {
             if (i + 1 == argc || argv[i + 1][0] == '\0') {
                 std::fprintf(stderr, "--nuki-log requires a path\n");
@@ -211,6 +220,16 @@ int main(int argc, char** argv) {
     liveProfile.params.commonTurnEnabled = commonTurnEnabled;
     simProfile.params.commonTurnEnabled = commonTurnEnabled;
     liveProfile.nukiValue = simProfile.nukiValue = nukiValue;
+    std::ofstream ponFile;
+    if (!ponPath.empty()) {
+        ponFile.open(ponPath);
+        if (!ponFile) {
+            std::fprintf(stderr, "cannot open pon census: %s\n", ponPath.c_str());
+            return 2;
+        }
+        liveProfile.ponCensus = simProfile.ponCensus = true;
+        liveProfile.ponCensusOut = simProfile.ponCensusOut = &ponFile;
+    }
     std::ofstream nukiFile;
     if (!nukiPath.empty()) {
         nukiFile.open(nukiPath);
@@ -323,6 +342,18 @@ int main(int argc, char** argv) {
     if (profile != "none") {
         evStats.print(profile == "live" ? "ev-live" : "ev-sim");
         opponentStats.print(l1 ? "control-sim" : "heuristic");
+    }
+    if (!ponPath.empty()) {
+        const auto& c = (profile == "live" ? evLive : evSim).ponCensusCounters();
+        std::printf("pon opportunities=%ld filterPass=%ld evalOk=%ld evalFail=%ld "
+                    "wouldPon=%ld wouldPonRate=%.6f perKyoku=%.6f meanMs=%.3f maxMs=%.3f "
+                    "meanEvalMs=%.3f meanSensitivityMs=%.3f\n",
+                    c.opportunities, c.filterPass, c.evalOk, c.evalFail, c.wouldPon,
+                    c.evalOk ? double(c.wouldPon) / c.evalOk : 0.,
+                    evStats.kyoku ? double(c.opportunities) / evStats.kyoku : 0.,
+                    c.opportunities ? c.totalMs / c.opportunities : 0., c.maxMs,
+                    c.filterPass ? c.evalMs / c.filterPass : 0.,
+                    c.sensitivityAttempts ? c.sensitivityMs / c.sensitivityAttempts : 0.);
     }
     if (evDefense && profile != "none") {
         const sanma::DefenseCounters& dc =

@@ -62,6 +62,16 @@ struct EvProfile {
     std::ostream* evLatencyOut = nullptr;
     bool nukiValue = true;
     std::ostream* nukiLogOut = nullptr;
+    bool ponCensus = false;
+    std::ostream* ponCensusOut = nullptr;
+};
+
+struct PonCensusCounters {
+    long opportunities = 0, filterPass = 0, evalOk = 0, evalFail = 0;
+    long ponTenpai = 0, wouldPon = 0, wouldPonTenpai = 0;
+    long sensitivityAttempts = 0;
+    double totalMs = 0, evalMs = 0, ponMs = 0, passMs = 0, maxMs = 0;
+    double sensitivityMs = 0, auxMs = 0;
 };
 
 EvProfile evLiveProfile(); // shipped bot v1 defaults
@@ -92,7 +102,11 @@ public:
         return defCounters_;
     }
 
+    const PonCensusCounters& ponCensusCounters() const { return census_; }
+
 private:
+    PonCensusCounters census_;
+    void recordPon(const View&, int discarder, PhysTile);
     EvProfile profile_;
     sanma::DefenseCounters defCounters_;
     long phase5OnlyIndex_ = -1;
