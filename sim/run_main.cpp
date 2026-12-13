@@ -15,6 +15,8 @@
 //   --defense-trace PATH   write JSONL defense decision traces
 //                          (implies --ev-defense)
 //   --ev-[no-]nuki-value   early structural nuki estimator (default ON)
+//   --ev-pon               enable EV seat pon decisions (default OFF)
+//   --pon-log PATH         log decisions as JSONL (implies --ev-pon)
 //   --pon-census PATH      shadow legal pon opportunities on the EV seat
 //   --nuki-log PATH        log EV nuki decisions without changing policy
 //   --ev-latency-log PATH  write JSONL latency for root EV decisions
@@ -125,7 +127,8 @@ int main(int argc, char** argv) {
     std::string logPath;
     std::string tracePath;
     bool nukiValue = EvProfile{}.nukiValue;
-    std::string ponPath;
+    bool evPon = false;
+    std::string ponPath, ponLogPath;
     std::string nukiPath;
     std::string evLatencyPath;
     for (int i = 1; i < argc; ++i) {
@@ -167,12 +170,15 @@ int main(int argc, char** argv) {
             nukiValue = true;
         else if (!std::strcmp(argv[i], "--ev-no-nuki-value"))
             nukiValue = false;
-        else if (!std::strcmp(argv[i], "--pon-census")) {
-            if (i + 1 == argc || argv[i + 1][0] == '\0') {
-                std::fprintf(stderr, "--pon-census requires a path\n");
+        else if (!std::strcmp(argv[i], "--ev-pon")) evPon = true;
+        else if (!std::strcmp(argv[i], "--pon-log") || !std::strcmp(argv[i], "--pon-census")) {
+            const bool production = !std::strcmp(argv[i], "--pon-log");
+            if (i + 1 == argc || argv[i + 1][0] == '\0' ||
+                !std::strncmp(argv[i + 1], "--", 2)) {
+                std::fprintf(stderr, "%s requires a path\n", argv[i]);
                 return 2;
             }
-            ponPath = argv[++i];
+            (production ? ponLogPath : ponPath) = argv[++i];
         }
         else if (!std::strcmp(argv[i], "--nuki-log")) {
             if (i + 1 == argc || argv[i + 1][0] == '\0') {
@@ -188,6 +194,10 @@ int main(int argc, char** argv) {
             }
             evLatencyPath = argv[++i];
         }
+    }
+    if (profile == "none" && (evPon || !ponLogPath.empty())) {
+        std::fprintf(stderr, "--ev-pon/--pon-log requires an EV seat profile (sim or live)\n");
+        return 2;
     }
     const bool l1 = environment == "l1";
     if ((!l1 && environment != "l0") || (l1 && (!crn || profile == "none"))) {
@@ -220,7 +230,19 @@ int main(int argc, char** argv) {
     liveProfile.params.commonTurnEnabled = commonTurnEnabled;
     simProfile.params.commonTurnEnabled = commonTurnEnabled;
     liveProfile.nukiValue = simProfile.nukiValue = nukiValue;
-    std::ofstream ponFile;
+    std::ofstream ponFile, ponLogFile;
+    if (!ponLogPath.empty()) {
+        evPon = true;
+        if (ponLogPath != ponPath) {
+            ponLogFile.open(ponLogPath);
+            if (!ponLogFile) {
+                std::fprintf(stderr, "cannot open pon log: %s\n", ponLogPath.c_str());
+                return 2;
+            }
+            liveProfile.ponLogOut = simProfile.ponLogOut = &ponLogFile;
+        }
+    }
+    liveProfile.pon = simProfile.pon = evPon;
     if (!ponPath.empty()) {
         ponFile.open(ponPath);
         if (!ponFile) {
@@ -343,17 +365,23 @@ int main(int argc, char** argv) {
         evStats.print(profile == "live" ? "ev-live" : "ev-sim");
         opponentStats.print(l1 ? "control-sim" : "heuristic");
     }
-    if (!ponPath.empty()) {
+    if (evPon || !ponPath.empty()) {
         const auto& c = (profile == "live" ? evLive : evSim).ponCensusCounters();
         std::printf("pon opportunities=%ld filterPass=%ld evalOk=%ld evalFail=%ld "
                     "wouldPon=%ld wouldPonRate=%.6f perKyoku=%.6f meanMs=%.3f maxMs=%.3f "
-                    "meanEvalMs=%.3f meanSensitivityMs=%.3f\n",
+                    "meanEvalMs=%.3f meanSensitivityMs=%.3f "
+                    "responses=%ld executed=%ld executedTenpai=%ld ponTenpai=%ld wouldPonTenpai=%ld "
+                    "kakanOpportunities=%ld daiminkanOpportunities=%ld redCandidates=%ld "
+                    "totalMs=%.3f ponMs=%.3f passMs=%.3f\n",
                     c.opportunities, c.filterPass, c.evalOk, c.evalFail, c.wouldPon,
                     c.evalOk ? double(c.wouldPon) / c.evalOk : 0.,
                     evStats.kyoku ? double(c.opportunities) / evStats.kyoku : 0.,
                     c.opportunities ? c.totalMs / c.opportunities : 0., c.maxMs,
                     c.filterPass ? c.evalMs / c.filterPass : 0.,
-                    c.sensitivityAttempts ? c.sensitivityMs / c.sensitivityAttempts : 0.);
+                    c.sensitivityAttempts ? c.sensitivityMs / c.sensitivityAttempts : 0.,
+                    c.responses, c.executed, c.executedTenpai, c.ponTenpai, c.wouldPonTenpai,
+                    c.kakanOpportunities, c.daiminkanOpportunities, c.redCandidates,
+                    c.totalMs, c.ponMs, c.passMs);
     }
     if (evDefense && profile != "none") {
         const sanma::DefenseCounters& dc =

@@ -232,6 +232,13 @@ int shantenFast(const Counts& c);
 // pairs/standard condition alone would NOT open the gate for it).
 int shantenFastGated(const Counts& c);
 
+// Improving copies excluding the hand and its fixed melds (no other visibility).
+int evUkeireTotal(const Counts& c, const EvContext& ctx);
+
+// Standard only, including off-size hands (0..14 tiles, 0..4 copies
+// per type, target 0..4). Counts are unchecked on the fast path.
+int shantenStandardFastFor(const Counts& c, int target);
+
 // Value of a 3n+1 (waiting) hand over the next `turns` own draws
 // (subject to the EvParams tier cap for the hand's shanten, unless
 // tierCapsEnabled is false). Tenpai values include ron wins when

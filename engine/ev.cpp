@@ -187,12 +187,15 @@ SegFrontier segmentFrontier(const Counts& c, int base, int len, bool suit) {
     return {scratch.data(), static_cast<int>(scratch.size())};
 }
 
-int fastStandard(const Counts& c) {
+int fastStandardFor(const Counts& c, int target) {
     // Reachability over (groups, taatsu, pairs); iterate only the
     // reachable states, encoded as (G*11 + T)*8 + NP. Mirrors
-    // shantenStandard()'s semantics exactly: maximize
-    // 2*groups + min(taatsu, 4-groups) + pair, where pairs beyond the
+    // shantenStandardFor()'s semantics exactly: maximize
+    // 2*groups + min(taatsu, target-groups) + pair, where pairs beyond the
     // single head count as taatsu.
+    // At <=14 tiles, g <= 4 and t + np <= 7, so no state is clipped.
+    // Even for g > target the value grows with g (slope 1), hence
+    // Pareto pruning still holds. Keep the negative remainder as in DFS.
     int cur[6 * 11 * 8], nxt[6 * 11 * 8];
     bool seen[6 * 11 * 8];
     int nCur = 1;
@@ -228,10 +231,14 @@ int fastStandard(const Counts& c) {
         const int np = code % 8, t0 = (code / 8) % 11, g = code / 88;
         const int t = t0 + (np >= 1 ? np - 1 : 0);
         const int v =
-            2 * g + std::min(t, std::max(0, 4 - g)) + (np >= 1 ? 1 : 0);
+            2 * g + std::min(t, target - g) + (np >= 1 ? 1 : 0);
         best = std::max(best, v);
     }
-    return 8 - best;
+    return 2 * target - best;
+}
+
+int fastStandard(const Counts& c) {
+    return fastStandardFor(c, 4);
 }
 
 // --- Bounded flat DP memo ------------------------------------------
@@ -567,7 +574,6 @@ int tierTurns(int rootShanten, int turns, const EvParams& params) {
 // evaluateDiscardsEv share this cache: melds, reds and scoring inputs
 // are fixed. Candidate-specific rivers affect neither score nor shanten.
 struct ScoreCaches {
-    std::unordered_map<HandKey, int, KeyHash> fixedShanten;
     std::unordered_map<HandKey, double, KeyHash> tsumo;
     std::unordered_map<HandKey, double, KeyHash> ron;
 };
@@ -622,9 +628,7 @@ public:
 private:
     int shantenOf(const Counts& c) {
         if (ctx_.melds.empty()) return shantenFastGated(c);
-        auto [it, inserted] = scores_.fixedShanten.try_emplace(packHand(c));
-        if (inserted) it->second = evShanten(c, ctx_);
-        return it->second;
+        return evShanten(c, ctx_);
     }
 
     int ukeireFast(const Counts& c) {
@@ -1399,6 +1403,22 @@ private:
 
 } // namespace
 
+int evUkeireTotal(const Counts& c, const EvContext& ctx) {
+    return rootUkeire(c, ctx);
+}
+
+int shantenStandardFastFor(const Counts& c, int target) {
+    if (target < 0 || target > 4) return shantenStandardFor(c, target);
+    // Separate from closed gated/ungated caches. A fixed meld only
+    // changes the set target. Full-key comparison makes eviction exact.
+    struct Entry { HandKey key; int value; };
+    static Entry memo[1 << 18];
+    const HandKey key = (packHand(c) << 3) | (target + 1);
+    auto& slot = memo[hash128(key) & ((1 << 18) - 1)];
+    if (slot.key != key) slot = {key, fastStandardFor(c, target)};
+    return slot.value;
+}
+
 int shantenFast(const Counts& c) {
     int total = 0;
     for (int v : c) total += v;
@@ -1467,7 +1487,7 @@ int shantenFastGated(const Counts& c) {
 int evShanten(const Counts& hand, const EvContext& ctx) {
     if (ctx.melds.empty()) return shantenFastGated(hand);
     validateMelds(ctx);
-    return shantenStandardFor(hand, 4 - static_cast<int>(ctx.melds.size()));
+    return shantenStandardFastFor(hand, 4 - static_cast<int>(ctx.melds.size()));
 }
 
 EvResult evaluateHand(const Counts& hand, const Counts& visible,

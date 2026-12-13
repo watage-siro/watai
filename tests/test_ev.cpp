@@ -9,6 +9,7 @@
 #include <cmath>
 #include <iostream>
 #include <limits>
+#include <random>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -71,6 +72,72 @@ sanma::EvParams neutralParams() {
 
 int main() {
     using namespace sanma;
+    {
+        EvContext ctx;
+        ctx.melds.push_back({MeldKind::Pon, {13,13,13}});
+        Counts h{};
+        // 46p 123789s EE waits only on 5p.
+        for (int t : {12,14,18,19,20,24,25,26,27,27}) ++h[t];
+        check("pon leaves one 5p for kanchan", evUkeireTotal(h, ctx) == 1);
+        h = {}; // 1235p 123789s, dead tanki
+        for (int t : {9,10,11,13,18,19,20,24,25,26}) ++h[t];
+        check("pon plus fourth 5p leaves no wait", evUkeireTotal(h, ctx) == 0);
+        check("out-of-range targets use DFS",
+              shantenStandardFastFor(h, -1) == shantenStandardFor(h, -1) &&
+              shantenStandardFastFor(h, 5) == shantenStandardFor(h, 5));
+    }
+    {
+        std::mt19937 rng(20261213);
+        bool same = true;
+        for (int n = 0; n <= 14; ++n) {
+            for (int sample = 0; sample < 1000; ++sample) {
+                Counts h{};
+                for (int k = 0; k < n; ) {
+                    const int t = sample % 5 ? rng() % 34 : 9 + rng() % 9;
+                    if (h[t] < 4) { ++h[t]; ++k; }
+                }
+                // Include off-size counts, in particular groups > target.
+                for (int target = 0; target <= 4; ++target)
+                    same &= shantenStandardFastFor(h, target) == shantenStandardFor(h, target);
+            }
+        }
+        check("fixed standard vs DFS (75000 cases)", same);
+    }
+    {
+        // Captured from 4e93fe1 with the DFS oracle, default params, T=4.
+        const double expected[][2] = {
+            {0x1.9f04144af4f3ep+9, 0x1.29c449efc736p-1},
+            {0x1.4a1207679b91p+8, 0x1.c8f61c756bea4p-3},
+            {0x1.ebeebe241862p+7, 0x1.4ea416ecf2ac8p-3},
+            {0x1.17466de36c5cap+11, 0x1.a510ab02cea98p-1},
+            {0x1.bf4aedc60c554p+10, 0x1.31797797fce5dp-2},
+            {0x1.1d9375ecb57ffp+10, 0x1.fc60edfef8aeep-3},
+            {0x1.1f8242c4bd0eep+15, 0x1.a5556562b3042p-1},
+            {0x1.a1c4a28c3afa4p+13, 0x1.2e71cf9eb372ep-2},
+            {0x1.a10a9926d36d6p+13, 0x1.fa618ac40dbbcp-3},
+        };
+        int index = 0;
+        const int tiles[] = {29,29,12,13,14,21,22,23,9,10};
+        for (int m = 1; m <= 3; ++m) {
+            EvContext ctx;
+            Counts visible{};
+            for (int t = 31; t < 31 + m; ++t) {
+                ctx.melds.push_back({MeldKind::Pon, {t,t,t}});
+                visible[t] = 3;
+            }
+            Counts h{};
+            for (int k = 0; k < 12 - 3*m; ++k) ++h[tiles[k]];
+            for (int last : {tiles[12 - 3*m], 17, 28}) {
+                ++h[last];
+                const auto r = evaluateHand(h, visible, ctx, EvParams{}, 4);
+                check("open EV bits " + std::to_string(index),
+                      r.ev == expected[index][0] && r.winProb == expected[index][1]);
+                ++index;
+                --h[last];
+            }
+        }
+    }
+
     const Counts zero{}; // no visible tiles
     const EvParams params = neutralParams();
 

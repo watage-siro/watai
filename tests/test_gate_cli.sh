@@ -20,6 +20,15 @@ expect_error() {
     fi
 }
 
+for flag in --pon-log --pon-census; do
+    expect_error "$flag requires a path" ./build/sim_run "$flag" --validate
+    [ "$status" -eq 2 ]
+done
+expect_error 'requires an EV seat profile' ./build/sim_run --ev-seat-profile none --ev-pon
+[ "$status" -eq 2 ]
+expect_error 'requires an EV seat profile' ./build/sim_run --pon-log "$tmp/pon" --ev-seat-profile none
+[ "$status" -eq 2 ] && [ ! -e "$tmp/pon" ]
+
 # One real position keeps the successful check and shard tests small.
 awk '{print} /^END$/{exit}' tools/evcorpus.txt > "$tmp/one"
 for repeat in 0 -1 1junk; do

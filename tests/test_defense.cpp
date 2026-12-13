@@ -1054,6 +1054,41 @@ static void testSelector() {
               r.rawAttackBestTile == tOpen && r.selectedTile == tOpen);
     }
 
+    {
+        // White pon. Treating the 11 concealed tiles as closed screens 8p.
+        const Counts hand = handOf({"1m","9m","1p","2p","3p","8p","9p","1s","9s","E","S"});
+        const int safe = tileIndex("8p"), danger = tileIndex("1p");
+        PublicInfo threat;
+        threat.seats[1].riichi = true;
+        for (int seat : {1, 2}) {
+            threat.seats[seat].draws = 10;
+            threat.seats[seat].discardCounts[safe] = 1;
+        }
+        Counts visible{};
+        visible[safe] = 2;
+        visible[31] = 3;
+        SelectorInput in;
+        in.loss = lossCtx(threat, visible, hand);
+        const auto risk = evaluateDiscardRisk(in.loss, danger);
+        in.cands = {cand(safe, 0, 0, 0), cand(danger, risk.L / 2, 0, 1)};
+        in.a0Tile = danger;
+        const auto closed = selectDiscard(in);
+        check("closed screen splits eligibility on open fixture",
+              !closed.fallback && !closed.cands[0].eligible && closed.cands[1].eligible);
+        in.fixedMelds = 1;
+        const auto open = selectDiscard(in);
+        check("open defense prefers safe 8p by A-L over higher attack",
+              risk.valid && risk.L > 0 && !open.fallback &&
+              open.rawAttackBestTile == danger && open.selectedTile == safe);
+        for (const auto& candidate : open.cands) {
+            Counts after = hand;
+            --after[candidate.tile];
+            check("open defense uses standard shanten without screen",
+                  candidate.eligible && !candidate.blocked &&
+                  candidate.shantenAfter == shantenStandardFor(after, 3));
+        }
+    }
+
     // All candidates blocked: eligibility falls back to all
     // candidates (the screen's return-0 rule), selection runs.
     // The hand holds 9 yaochu types as singles plus a pair of

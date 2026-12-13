@@ -6584,6 +6584,153 @@ static void testExhaustiveNorthTanki() {
     }
 }
 
+static void testPonPolicy() {
+    View v;
+    v.drawable = 6;
+    v.scores.fill(35000);
+    auto setup = [&](int t, std::initializer_list<int> tiles) {
+        v.hand.clear();
+        for (int x : tiles) v.hand.push_back({x, false});
+        v.rivers[1] = {{t, false}};
+        v.discardCounts[1] = {};
+        v.discardCounts[1][t] = 1;
+    };
+    std::ostringstream log;
+    auto p = evSimProfile();
+    p.pon = p.defense = true;
+    p.ponLogOut = &log;
+    EvPlayer player(p);
+    const auto& c = player.ponCensusCounters();
+    auto respond = [&](int t) {
+        return player.onDiscard(v, 1, {t,false}, false).type;
+    };
+    setup(13, {13,13,13,9,10,11,18,19,20,0,8,28,29});
+    v.hand[0].red = true;
+    check("pon two shanten screened", respond(13) == ActType::Pass &&
+          c.filterPass == 0 && c.evalOk == 0 && c.daiminkanOpportunities == 1);
+    auto row = parseLog(log.str()).back();
+    check("pon filter boundary and plain first", row["minShantenAfter"] == 2 &&
+          row["filterReason"] == "far" && row["chosenConsumeRed"] == 0 &&
+          row["consumeRedCandidates"] == json::array({0,1}) && row["V_pon"].is_null() &&
+          row.at("chosenDiscardTenpai").is_null() && row.at("ponResponse") == false);
+    setup(31, {31,31,9,10,11,12,13,14,18,19,20,29,29});
+    check("production ron priority", respond(31) == ActType::Ron && c.opportunities == 1);
+    setup(31, {31,31,9,10,11,12,13,14,18,19,20,29,0});
+    v.honba = -1;
+    check("production invalid L passes", respond(31) == ActType::Pass && c.evalFail == 1);
+    v.honba = 0;
+    check("pon response without confirmation (ron cancellation)",
+          respond(31) == ActType::Pon && c.responses == 1 &&
+          c.executed == 0 && c.executedTenpai == 0);
+    check("new white pon response", respond(31) == ActType::Pon && c.responses == 2);
+    row = parseLog(log.str()).back();
+    check("production strict gain without aux", row.at("ponResponse") == true &&
+          !row.contains("executed") && row.at("chosenDiscardTenpai") == true &&
+          row["diff"].get<double>() > 0 && row["nextL"].is_null() &&
+          row["V_pon_T1"].is_null() && !row.contains("auxMs") && c.sensitivityAttempts == 0);
+    {
+        auto both = p;
+        std::ostringstream production, shadow;
+        both.ponLogOut = &production;
+        both.ponCensus = true;
+        both.ponCensusOut = &shadow;
+        EvPlayer combined(both);
+        const auto action = combined.onDiscard(v, 1, {31,false}, false);
+        const auto& counters = combined.ponCensusCounters();
+        check("combined census shares the production evaluation",
+              action.type == ActType::Pon && counters.evalOk == 1 && counters.responses == 1 &&
+              counters.executed == 0 &&
+              counters.sensitivityAttempts == 1 && production.str() == shadow.str() &&
+              parseLog(shadow.str()).at(0).at("diff") == row.at("diff"));
+    }
+    {
+        // W and 1m are dangerous. Either could be cut for tenpai, but
+        // the only discard safe against both riichi hands breaks 123s.
+        View threatened = v;
+        threatened.drawable = 1;
+        for (int s : {1, 2}) {
+            threatened.riichi[s] = true;
+            threatened.rivers[s].insert(threatened.rivers[s].begin(), {18, false});
+            threatened.discardCounts[s][18] = 1;
+        }
+        EvPlayer cautious(p);
+        cautious.onDiscard(threatened, 1, {31,false}, false);
+        const auto decision = parseLog(log.str()).back();
+        check("possible tenpai differs from chosen discard",
+              decision.at("ponTenpai") == true && decision.at("discard") == 18 &&
+              decision.at("chosenDiscardTenpai") == false);
+    }
+    v.hand.erase(v.hand.begin(), v.hand.begin()+2);
+    v.rivers[1].clear();
+    v.melds[0].push_back({MeldKind::Pon, std::vector<PhysTile>(3, {31,false}), 1, 31});
+    v.callsMade = 1;
+    v.ponCalledType = 31;
+    auto discard = player.onDraw(v);
+    check("confirmed pon uses stashed discard", discard.type == ActType::Discard &&
+          discard.tileType == row["discard"] && c.executed == 1 && c.executedTenpai == 1);
+    EvPlayer recompute(p);
+    check("confirmed pon without stash recomputes tenpai",
+          recompute.onDraw(v).tileType == discard.tileType &&
+          recompute.ponCensusCounters().executed == 1 &&
+          recompute.ponCensusCounters().executedTenpai == 1);
+    v.honba = -1; // force invalid loss after the call
+    // 11335p 112233s. Closed ranking cuts 1p. With White fixed,
+    // cutting 3p instead leaves a 4p wait.
+    setup(32, {9,9,11,11,13,18,18,19,19,20,20});
+    EvPlayer fallback(p);
+    const auto fallbackDiscard = fallback.onDraw(v);
+    check("post pon EV failure still leaves open tenpai",
+          fallbackDiscard.type == ActType::Discard && fallbackDiscard.tileType == 11 &&
+          fallback.ponCensusCounters().executedTenpai == 1);
+    v.honba = 0;
+    setup(32, {32,32,32,9,10,11,18,19,20,29});
+    v.ponCalledType = -1;
+    v.riichi[1] = true;
+    const auto second = respond(32);
+    row = parseLog(log.str()).back();
+    check("second pon under threat excludes kuikae", second != ActType::Daiminkan &&
+          row["existingMelds"] == 1 && row["evalOk"] == true && row["discard"] != 32 &&
+          row["threats"] == 1 && c.daiminkanOpportunities == 2);
+    v.riichi[1] = false;
+    v.hasDrawn = true;
+    auto draw = [&](int t) {
+        v.drawn = {t,false};
+        v.hand.back() = v.drawn;
+        return player.onDraw(v).type;
+    };
+    setup(32, {9,10,11,12,13,14,18,19,20,29,29});
+    check("open tsumo", draw(29) == ActType::Tsumo);
+    check("kakan counted only and open defense", draw(31) == ActType::Discard &&
+          c.kakanOpportunities == 1 && player.defenseCounters().decisions == 1 &&
+          player.defenseCounters().riichiScans == 0);
+    check("open floating north", draw(30) == ActType::Nuki);
+    setup(32, {9,10,11,12,13,14,18,19,30,30,0});
+    check("open north head", draw(0) == ActType::Discard);
+    setup(32, {0,8,9,12,15,18,21,24,27,28,29});
+    check("open phase5 bypass", draw(29) == ActType::Discard &&
+          player.defenseCounters().bypassHighShanten == 1);
+    v.hasDrawn = false;
+    v.drawable = 1;
+    setup(32, {32,32,0,8,9,12,15,18,21,24});
+    // Both opponents have discarded 1m. The safe discard costs zero
+    // and neither branch can win at T=1.
+    for (int s : {1, 2}) {
+        v.rivers[s].insert(v.rivers[s].begin(), {0, false});
+        v.discardCounts[s][0] = 1;
+    }
+    const auto far = respond(32);
+    row = parseLog(log.str()).back();
+    check("far yakuhai compared, no gain passes", far == ActType::Pass &&
+          row["filterReason"] == "yakuhai" && row["evalOk"] == true && row["diff"] == 0 &&
+          row.at("wouldPon") == false && row.at("ponResponse") == false);
+    v.melds[0].push_back({MeldKind::Pon, std::vector<PhysTile>(3, {32,false}), 1, 32});
+    setup(33, {33,33,9,10,11,0,8});
+    respond(33);
+    row = parseLog(log.str()).back();
+    check("third pon evaluated", row["existingMelds"] == 2 && row["evalOk"] == true);
+
+}
+
 static void testPonCensus() {
     View v;
     v.drawable = 6;
@@ -6609,6 +6756,7 @@ static void testPonCensus() {
     const auto& c = on.ponCensusCounters();
     check("pon census pass", act.type == ActType::Pass && rows.size() == 1 &&
           c.opportunities == 1 && c.filterPass == 1 && c.evalOk == 1 &&
+          c.responses == 0 && c.executed == 0 && rows[0].at("ponResponse") == false &&
           rows[0]["ponTenpai"] == true && rows[0]["T"] == 2 && rows[0]["diff_T1"].is_number());
     const auto& row = rows.at(0);
     auto value = [&](const char* key) { return row.at(key).get<double>(); };
@@ -6783,6 +6931,7 @@ int main() {
     if (want("Y")) testSituationalNukiStacking();
     if (want("Z")) testDefenseWiring();
     if (want("AB")) testPonCensus();
+    if (want("AC")) testPonPolicy();
     if (want("AA")) {
         testRiichiDepositRonVoided();
         testRiichiDepositAcceptedOnPass();

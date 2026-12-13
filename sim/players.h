@@ -62,6 +62,8 @@ struct EvProfile {
     std::ostream* evLatencyOut = nullptr;
     bool nukiValue = true;
     std::ostream* nukiLogOut = nullptr;
+    bool pon = false;
+    std::ostream* ponLogOut = nullptr;
     bool ponCensus = false;
     std::ostream* ponCensusOut = nullptr;
 };
@@ -69,6 +71,8 @@ struct EvProfile {
 struct PonCensusCounters {
     long opportunities = 0, filterPass = 0, evalOk = 0, evalFail = 0;
     long ponTenpai = 0, wouldPon = 0, wouldPonTenpai = 0;
+    long responses = 0, executed = 0, executedTenpai = 0, redCandidates = 0;
+    long kakanOpportunities = 0, daiminkanOpportunities = 0;
     long sensitivityAttempts = 0;
     double totalMs = 0, evalMs = 0, ponMs = 0, passMs = 0, maxMs = 0;
     double sensitivityMs = 0, auxMs = 0;
@@ -106,7 +110,9 @@ public:
 
 private:
     PonCensusCounters census_;
-    void recordPon(const View&, int discarder, PhysTile);
+    int pendingDiscard_ = -1;
+    bool pendingTenpai_ = false; // valid only with pendingDiscard_
+    bool decidePon(const View&, int discarder, PhysTile);
     EvProfile profile_;
     sanma::DefenseCounters defCounters_;
     long phase5OnlyIndex_ = -1;

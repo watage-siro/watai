@@ -203,6 +203,7 @@ struct SelectorInput {
     LossContext loss;
     std::vector<SelectorCandidate> cands; // one per evals entry
     int a0Tile = -1; // the caller's A0 (screen) pick tile
+    int fixedMelds = 0; // positive excludes special hands
 };
 
 // The addendum section-3 within-mode chain as a standalone
