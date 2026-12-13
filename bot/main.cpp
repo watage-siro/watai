@@ -25,8 +25,8 @@
 //     all tracked); the same ron test also answers the kan and
 //     nukidora windows: chankan on a kakan (situational-only wins
 //     included), kokushi-only ron on an ankan, plain ron on a
-//     nukied North, and houtei ron on the final discard; no
-//     pon/chi responses
+//     nukied North, and houtei ron on the final discard
+//   * optional --ev-pon (default OFF), sharing the simulator policy
 //
 // With --heuristic the bot runs the exact v0 logic instead (shanten +
 // ukeire discards, riichi on tenpai with >= 2 winning copies left,
@@ -46,6 +46,7 @@
 #include "defense_select.h"
 #include "ev.h"
 #include "legal.h"
+#include "pon_decide.h"
 #include "nuki_value.h"
 #include "shanten.h"
 
@@ -72,6 +73,7 @@ struct InputMachine {
     std::string drawn;                 // tile from the latest own tsumo
     bool riichi = false;               // riichi accepted
     bool riichiDeclared = false;       // we declared reach, awaiting acceptance
+    int pendingPonDiscard = -1;
     bool pendingReach = false;         // must discard as the reach follow-up
     std::string reachDiscard;          // planned discard for the reach
     bool reachDiscardTsumogiri = false;
@@ -707,6 +709,9 @@ struct InputMachine {
 struct Bot : InputMachine {
     bool useEv = true;
     bool nukiValue = true;
+    bool evPon = false;
+    bool ponEnabled() const { return useEv && evPon; }
+    bool openEv() const { return ponEnabled() && id >= 0 && !seats[id].melds.empty(); }
     // Defense D1 phase 4 (experimental, default OFF; --defense):
     // the EV discard/riichi decisions run through the shared
     // selector / riichi V scan (engine/defense_select.h), the
@@ -756,6 +761,13 @@ struct Bot : InputMachine {
         c.doraIndicators = doraIndicators;
         c.nukidora = kita;
         c.redFives = redFivesInHand();
+        if (ponEnabled()) {
+            c.melds = ownMelds();
+            for (const auto& name : hand)
+                if (isRedFive(name)) ++c.closedReds[tileIndex(name)];
+            for (const auto& m : seats[id].melds)
+                for (const auto& name : m.tiles) c.redFives += isRedFive(name);
+        }
         // Global part of furiten (temporary / riichi); the
         // river part is carried separately in ownDiscards below
         // and refined per candidate hand in the riichi comparison.
@@ -769,7 +781,7 @@ struct Bot : InputMachine {
         c.ownDiscards = ownDiscards;
         c.opponentPressure = false;
         for (int p = 0; p < 3; ++p)
-            if (p != id && (oppRiichi[p] || oppMelds[p] >= 2))
+            if (p != id && (oppRiichi[p] || (ponEnabled() ? seats[p].melds.size() >= 2 : oppMelds[p] >= 2)))
                 c.opponentPressure = true;
         // Own draws already taken (incl. the tile just drawn):
         // anchors the turn-dependent survival discount.
@@ -780,7 +792,7 @@ struct Bot : InputMachine {
     LegalState legalState(bool hasDrawn) const {
         LegalState state;
         state.hand = counts();
-        if (phase5) state.melds = ownMelds();
+        if (phase5 || ponEnabled()) state.melds = ownMelds();
         state.kansBy = {kansBy[0], kansBy[1], kansBy[2]};
         state.seatWind = jikaze;
         state.roundWind = bakaze;
@@ -794,7 +806,7 @@ struct Bot : InputMachine {
         state.doraIndicators = doraIndicators;
         state.nukidora = kita;
         state.redFives = redFivesInHand();
-        if (phase5) for (const auto& m : seats[id].melds)
+        if (phase5 || ponEnabled()) for (const auto& m : seats[id].melds)
             for (const auto& name : m.tiles) state.redFives += isRedFive(name);
         state.hasDrawn = hasDrawn;
         state.drawnType = hasDrawn ? tileIndex(drawn) : -1;
@@ -804,6 +816,9 @@ struct Bot : InputMachine {
         // Kyushu and tenhou/chiihou only test whether callsMade is zero.
         state.callsMade = firstTurnClean ? 0 : 1;
         state.ponCalledType = -1;
+        if (openEv() && !hasDrawn && phase == Phase::AwaitDiscard && turn == id &&
+            latestDraw.empty() && seats[id].melds.back().kind == "pon")
+            state.ponCalledType = tileIndex(seats[id].melds.back().called);
         state.isDealer = (id == oya);
         return state;
     }
@@ -849,6 +864,16 @@ struct Bot : InputMachine {
                 else if (s == base + "r") hasRed = true;
             }
             if (hasRed && !hasPlain) protectedTypes.push_back(t);
+        }
+        if (openEv()) {
+            auto evals = fixedDiscardEvals(c, makeEvCtx());
+            const auto state = legalState(!latestDraw.empty());
+            evals.erase(std::remove_if(evals.begin(), evals.end(), [&](const auto& e) {
+                return !isLegal(state, {DecisionWindow::Draw}, {LegalActionKind::Discard, e.tile});
+            }), evals.end());
+            if (evals.empty()) return -1;
+            if (ranked) *ranked = phase5Rank(evals, jikaze, bakaze, doraTypes, protectedTypes);
+            return pickDiscardFromEvals(evals, jikaze, bakaze, doraTypes, protectedTypes);
         }
         if (ranked)
             *ranked = phase5Rank(evaluateDiscards(c), jikaze, bakaze, doraTypes, protectedTypes);
@@ -907,6 +932,7 @@ struct Bot : InputMachine {
     }
 
     bool chooseNukiEv(const Counts& c) const {
+        if (openEv()) return fixedNukiGuard(c, makeEvCtx());
         if (nukiGuardOkShared(c)) return true;
         if (!nukiValue || riichiDeclared || riichi || !seats[id].melds.empty()) return false;
         const auto ev = makeEvCtx();
@@ -990,7 +1016,8 @@ struct Bot : InputMachine {
         // and would void the abort. The --heuristic mode is the
         // frozen v0 baseline and does not declare.
         // Policy still requires exactly nine types within the API's >= 9.
-        if (isLegal(legalState(true), {DecisionWindow::Draw}, {LegalActionKind::Kyushu}) &&
+        const bool open = openEv();
+        if (!open && isLegal(legalState(true), {DecisionWindow::Draw}, {LegalActionKind::Kyushu}) &&
             kyushuKyuhaiPolicy(c)) {
             return {{"type", "ryukyoku"}};
         }
@@ -1071,7 +1098,7 @@ struct Bot : InputMachine {
         // discard (the audit 8-2 guard applied to the screened
         // pick), exactly as in EvPlayer. Riichi candidates are
         // tenpai discards and are never blocked.
-        const DiscardEv& front = evals[kokushiScreenPick(c, evals)];
+        const DiscardEv& front = open ? evals.front() : evals[kokushiScreenPick(c, evals)];
 
         // Defense D1 phase 4 (--defense, default OFF): the shared
         // selector re-ranks the same evals by V = A - L and the
@@ -1091,6 +1118,7 @@ struct Bot : InputMachine {
             const auto lctx = defenseLoss(c);
             SelectorInput sin;
             sin.loss = lctx;
+            if (open) sin.fixedMelds = static_cast<int>(ectx.melds.size());
             sin.a0Tile = front.tile;
             sin.cands.reserve(evals.size());
             for (size_t i = 0; i < evals.size(); ++i) {
@@ -1123,7 +1151,7 @@ struct Bot : InputMachine {
             // otherwise candidates are evaluated and counted
             // (and a shadow mode change traced) for a declaration
             // the emission-side gate would then refuse.
-            if (!sel.fallback && myScore() >= 1000 && wallLeft >= 3) {
+            if (!open && !sel.fallback && myScore() >= 1000 && wallLeft >= 3) {
                 // Chiitoi is always included at tenpai or better, so
                 // shantenGated(after) == 0 iff shanten(after) == 0.
                 const LegalState state = legalState(true);
@@ -1220,7 +1248,7 @@ struct Bot : InputMachine {
         bool legacyReach = false;
         std::optional<Phase5Result> root;
         if (defense && phase5 && rootInvalid) root = phase5Pick(c);
-        if (myScore() >= 1000) {
+        if (!open && myScore() >= 1000) {
             const int reachTurns = params.commonTurnEnabled
                                        ? commonRootTurns(c, turns, params)
                                        : turns;
@@ -1392,6 +1420,29 @@ struct Bot : InputMachine {
         return wasRonnable && isLegal(state, w, {LegalActionKind::Ron});
     }
 
+    json afterPon() {
+        const auto state = legalState(false);
+        const int called = state.ponCalledType;
+        auto legal = [&](int d) {
+            return d >= 0 && d < kTileTypes &&
+                   isLegal(state, {DecisionWindow::Draw}, {LegalActionKind::Discard, d});
+        };
+        int d = std::exchange(pendingPonDiscard, -1);
+        if (!legal(d)) {
+            try {
+                auto p = evParams;
+                const auto ctx = makeEvCtx();
+                const int turns = ponTurns(turnsAhead(), state.hand, ctx, p, called);
+                d = bestPonDiscard(defenseLoss(state.hand), ctx, p, turns, called).d;
+            } catch (const std::exception&) {
+                d = -1;
+            }
+            if (!legal(d)) d = heuristicDiscardPick(state.hand);
+        }
+        if (!legal(d)) return {{"type", "none"}};
+        return {{"type", "dahai"}, {"actor", id}, {"pai", pickTileString(d)}, {"tsumogiri", false}};
+    }
+
     json actOnOthersDahaiEv(const json& ev) {
         std::string pai = ev.value("pai", "");
         int idx = tileIndex(pai);
@@ -1402,6 +1453,22 @@ struct Bot : InputMachine {
                     {"actor", id},
                     {"target", ev.value("actor", -1)},
                     {"pai", pai}};
+        }
+        // U02: only ron can interrupt a pending four-kan abort.
+        if (ponEnabled() && !fourKanAbort()) {
+            const WindowContext window{DecisionWindow::DiscardResponse, idx, isRedFive(pai)};
+            const auto state = legalState(false);
+            if (isLegal(state, window, {LegalActionKind::Pon})) {
+                const auto r = decidePonEv(defenseLoss(state.hand), makeEvCtx(), idx,
+                                           window.tileRed, evParams, turnsAhead());
+                if (r.wouldPon()) {
+                    pendingPonDiscard = r.best.d;
+                    std::vector<std::string> consumed(2, tileName(idx));
+                    for (int i = 0; i < r.consumeRed; ++i) consumed[1-i] += "r";
+                    return {{"type", "pon"}, {"actor", id}, {"target", turn},
+                            {"pai", pai}, {"consumed", consumed}};
+                }
+            }
         }
         noteMiss(idx);
         return {{"type", "none"}};
@@ -1534,11 +1601,18 @@ struct Bot : InputMachine {
             if (useEv && next.phase == Phase::ResponseWindow &&
                 next.window == Window::Discard && next.turn != next.id) {
                 const auto kind = string(event, "type");
-                if (kind == "tsumo" || kind == "pon" || kind == "daiminkan")
+                const bool ownPon = ponEnabled() && kind == "pon" &&
+                                    integer(event, "actor", -1, 0, 2) == next.id;
+                if (!ownPon && (kind == "tsumo" || kind == "pon" || kind == "daiminkan"))
                     next.noteMiss(tileIndex(next.windowTile));
             }
             if (!next.apply(event, committed)) return none;
             const auto& type = event["type"];
+            // Keep a proposal only through metadata and the matching echo.
+            // InputMachine is staged so a rejected batch cannot consume it.
+            if (ponEnabled() && type != "dora" && type != "reach_accepted" &&
+                !(type == "pon" && next.turn == next.id))
+                next.pendingPonDiscard = -1;
             if (type != "dora" && type != "reach_accepted" && type != "hora_scores")
                 response = &event;
         }
@@ -1546,10 +1620,13 @@ struct Bot : InputMachine {
         static_cast<InputMachine&>(*this) = std::move(next);
         for (const auto& event : committed) trackEvent(event);
         if (!response || id < 0) return none;
-        for (const auto& m : seats[id].melds)
-            if (!phase5 || m.kind != "ankan") return none;
+        if (!ponEnabled()) {
+            for (const auto& m : seats[id].melds)
+                if (!phase5 || m.kind != "ankan") return none;
+        }
         const auto& event = *response;
         if (phase == Phase::AwaitDiscard && turn == id) {
+            if (ponEnabled() && event["type"] == "pon") return afterPon();
             if (event["type"] == "tsumo" || event["type"] == "start_kyoku")
                 return actOnTsumo();
             if (event["type"] == "reach" && pendingReach) return actOnReachFollowUp();
@@ -1569,6 +1646,10 @@ int main(int argc, char** argv) {
     for (int i = 1; i < argc; i++) {
         if (std::string(argv[i]) == "--heuristic")
             bot.useEv = false;
+        else if (std::string(argv[i]) == "--ev-pon")
+            bot.evPon = true;
+        else if (std::string(argv[i]) == "--no-ev-pon")
+            bot.evPon = false;
         else if (std::string(argv[i]) == "--nuki-value")
             bot.nukiValue = true;
         else if (std::string(argv[i]) == "--no-nuki-value")
