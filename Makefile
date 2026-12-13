@@ -23,13 +23,13 @@ build/test_defense: engine/shanten.cpp engine/score.cpp engine/ev.cpp engine/def
 	mkdir -p build
 	$(CXX) $(CXXFLAGS) -Iengine engine/shanten.cpp engine/score.cpp engine/ev.cpp engine/defense.cpp engine/defense_select.cpp tests/test_defense.cpp -o $@
 
-build/test_bot_tracker: engine/shanten.cpp engine/score.cpp engine/ev.cpp engine/defense.cpp engine/defense_select.cpp engine/legal.cpp engine/nuki_value.cpp engine/shanten.h engine/score.h engine/ev.h engine/defense.h engine/defense_select.h engine/legal.h engine/nuki_value.h bot/main.cpp tests/test_bot_tracker.cpp third_party/nlohmann/json.hpp
+build/test_bot_tracker: engine/shanten.cpp engine/score.cpp engine/ev.cpp engine/defense.cpp engine/defense_select.cpp engine/legal.cpp engine/pon_decide.cpp engine/nuki_value.cpp engine/shanten.h engine/score.h engine/ev.h engine/defense.h engine/defense_select.h engine/legal.h engine/pon_decide.h engine/nuki_value.h bot/main.cpp tests/test_bot_tracker.cpp third_party/nlohmann/json.hpp
 	mkdir -p build
-	$(CXX) $(CXXFLAGS) -Iengine -Ithird_party engine/shanten.cpp engine/score.cpp engine/ev.cpp engine/defense.cpp engine/defense_select.cpp engine/legal.cpp engine/nuki_value.cpp tests/test_bot_tracker.cpp -o $@
+	$(CXX) $(CXXFLAGS) -Iengine -Ithird_party engine/shanten.cpp engine/score.cpp engine/ev.cpp engine/defense.cpp engine/defense_select.cpp engine/legal.cpp engine/pon_decide.cpp engine/nuki_value.cpp tests/test_bot_tracker.cpp -o $@
 
-build/sanma_bot: engine/shanten.cpp engine/score.cpp engine/ev.cpp engine/defense.cpp engine/defense_select.cpp engine/legal.cpp engine/nuki_value.cpp engine/shanten.h engine/score.h engine/ev.h engine/defense.h engine/defense_select.h engine/legal.h engine/nuki_value.h bot/main.cpp third_party/nlohmann/json.hpp
+build/sanma_bot: engine/shanten.cpp engine/score.cpp engine/ev.cpp engine/defense.cpp engine/defense_select.cpp engine/legal.cpp engine/pon_decide.cpp engine/nuki_value.cpp engine/shanten.h engine/score.h engine/ev.h engine/defense.h engine/defense_select.h engine/legal.h engine/pon_decide.h engine/nuki_value.h bot/main.cpp third_party/nlohmann/json.hpp
 	mkdir -p build
-	$(CXX) $(CXXFLAGS) -Iengine -Ithird_party engine/shanten.cpp engine/score.cpp engine/ev.cpp engine/defense.cpp engine/defense_select.cpp engine/legal.cpp engine/nuki_value.cpp bot/main.cpp -o $@
+	$(CXX) $(CXXFLAGS) -Iengine -Ithird_party engine/shanten.cpp engine/score.cpp engine/ev.cpp engine/defense.cpp engine/defense_select.cpp engine/legal.cpp engine/pon_decide.cpp engine/nuki_value.cpp bot/main.cpp -o $@
 
 build/bench_bestdiscard: engine/shanten.cpp engine/shanten.h bench/bench_bestdiscard.cpp
 	mkdir -p build
@@ -96,23 +96,27 @@ build/defense_labels: engine/shanten.cpp engine/score.cpp engine/ev.cpp engine/d
 
 # Phase 3 simulator; not built by default.
 # Run: ./build/sim_fuzz --kyoku 1000 / ./build/sim_run --games 30 ...
-SIM_SRCS := engine/nuki_value.cpp engine/shanten.cpp engine/score.cpp engine/legal.cpp engine/ev.cpp engine/defense.cpp engine/defense_select.cpp sim/engine.cpp sim/players.cpp
-build/sim_fuzz: $(SIM_SRCS) engine/nuki_value.h engine/shanten.h engine/score.h engine/legal.h engine/ev.h engine/defense.h sim/sim_types.h sim/engine.h sim/pao.h sim/wall.h sim/players.h third_party/nlohmann/json.hpp sim/fuzz_main.cpp
+SIM_SRCS := engine/pon_decide.cpp engine/nuki_value.cpp engine/shanten.cpp engine/score.cpp engine/legal.cpp engine/ev.cpp engine/defense.cpp engine/defense_select.cpp sim/engine.cpp sim/players.cpp
+build/sim_fuzz: $(SIM_SRCS) engine/pon_decide.h engine/nuki_value.h engine/shanten.h engine/score.h engine/legal.h engine/ev.h engine/defense.h sim/sim_types.h sim/engine.h sim/pao.h sim/wall.h sim/players.h third_party/nlohmann/json.hpp sim/fuzz_main.cpp
 	mkdir -p build
 	$(CXX) $(CXXFLAGS) -Iengine -Isim -Ithird_party $(SIM_SRCS) sim/fuzz_main.cpp -o $@
 
-build/sim_run: $(SIM_SRCS) engine/nuki_value.h engine/shanten.h engine/score.h engine/legal.h engine/ev.h engine/defense.h sim/sim_types.h sim/dan_pt.h sim/engine.h sim/pao.h sim/wall.h sim/players.h third_party/nlohmann/json.hpp sim/run_main.cpp
+build/sim_run: $(SIM_SRCS) engine/pon_decide.h engine/nuki_value.h engine/shanten.h engine/score.h engine/legal.h engine/ev.h engine/defense.h sim/sim_types.h sim/dan_pt.h sim/engine.h sim/pao.h sim/wall.h sim/players.h third_party/nlohmann/json.hpp sim/run_main.cpp
 	mkdir -p build
 	$(CXX) $(CXXFLAGS) -Iengine -Isim -Ithird_party $(SIM_SRCS) sim/run_main.cpp -o $@
 
 sim_fuzz: build/sim_fuzz
 sim_run: build/sim_run
 
-build/test_sim: $(SIM_SRCS) engine/nuki_value.h engine/shanten.h engine/score.h engine/legal.h engine/ev.h engine/defense.h sim/sim_types.h sim/dan_pt.h sim/engine.h sim/pao.h sim/wall.h sim/players.h third_party/nlohmann/json.hpp tests/test_sim_engine.cpp
+build/test_bot_pon: $(SIM_SRCS) $(SIM_SRCS:.cpp=.h) sim/sim_types.h bot/main.cpp tests/test_bot_pon.cpp third_party/nlohmann/json.hpp
+	mkdir -p build
+	$(CXX) $(CXXFLAGS) -Iengine -Isim -Ithird_party $(SIM_SRCS) tests/test_bot_pon.cpp -o $@
+
+build/test_sim: $(SIM_SRCS) engine/pon_decide.h engine/nuki_value.h engine/shanten.h engine/score.h engine/legal.h engine/ev.h engine/defense.h sim/sim_types.h sim/dan_pt.h sim/engine.h sim/pao.h sim/wall.h sim/players.h third_party/nlohmann/json.hpp tests/test_sim_engine.cpp
 	mkdir -p build
 	$(CXX) $(CXXFLAGS) -Iengine -Isim -Ithird_party $(SIM_SRCS) tests/test_sim_engine.cpp -o $@
 
-build/test_sim_run_violation: build/sim_run tests/sim_run_violation_stub.cpp
+build/test_sim_run_violation: build/sim_run engine/pon_decide.h tests/sim_run_violation_stub.cpp
 	mkdir -p build
 	$(CXX) $(CXXFLAGS) -Iengine -Isim -Ithird_party $(filter-out sim/engine.cpp,$(SIM_SRCS)) sim/run_main.cpp tests/sim_run_violation_stub.cpp -o $@
 
@@ -125,7 +129,7 @@ build/nuki_ref: $(NUKI_SRCS) $(NUKI_SRCS:.cpp=.h) engine/defense.cpp engine/defe
 	@mkdir -p build
 	$(CXX) $(CXXFLAGS) -Iengine -Ithird_party $(filter %.cpp,$^) -o $@
 
-test: build/test_nuki_value build/test_shanten build/test_score build/test_ev build/test_defense build/test_bot_tracker build/test_sim build/test_legal \
+test: build/test_nuki_value build/test_shanten build/test_score build/test_ev build/test_defense build/test_bot_tracker build/test_bot_pon build/test_sim build/test_legal \
       build/evcorpus build/equiv build/defense_oracle build/legal_oracle build/test_sim_run_violation \
       build/handbuild build/calibrate build/defense_labels
 	./build/test_shanten
@@ -133,6 +137,7 @@ test: build/test_nuki_value build/test_shanten build/test_score build/test_ev bu
 	./build/test_ev
 	./build/test_defense
 	./build/test_bot_tracker
+	./build/test_bot_pon
 	./build/test_sim
 	./build/test_legal
 	./build/test_nuki_value
@@ -169,6 +174,6 @@ build/equiv: engine/shanten.cpp engine/score.cpp engine/ev.cpp engine/shanten.h 
 
 # D01-1 legal-action oracle; engine.cpp is included by the tool for predicate access.
 # Run: ./build/legal_oracle
-build/legal_oracle: $(SIM_SRCS) engine/nuki_value.h engine/shanten.h engine/score.h engine/legal.h engine/ev.h engine/defense.h engine/defense_select.h sim/sim_types.h sim/engine.h sim/pao.h sim/wall.h sim/players.h third_party/nlohmann/json.hpp tools/legal_oracle.cpp
+build/legal_oracle: $(SIM_SRCS) engine/pon_decide.h engine/nuki_value.h engine/shanten.h engine/score.h engine/legal.h engine/ev.h engine/defense.h engine/defense_select.h sim/sim_types.h sim/engine.h sim/pao.h sim/wall.h sim/players.h third_party/nlohmann/json.hpp tools/legal_oracle.cpp
 	mkdir -p build
 	$(CXX) $(CXXFLAGS) -Iengine -Isim -Ithird_party $(filter-out sim/engine.cpp,$(SIM_SRCS)) tools/legal_oracle.cpp -o $@

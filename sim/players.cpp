@@ -9,6 +9,7 @@
 #include <nlohmann/json.hpp>
 
 #include "legal.h"
+#include "pon_decide.h"
 #include "nuki_value.h"
 #include <iomanip>
 #include <sstream>
@@ -88,8 +89,7 @@ Action tsumogiriAction(const View& v) {
 // The mirrors use the GATED shanten, exactly like the public
 // decision helpers (shantenGated): with the chiitoi gate closed,
 // pair completions do not count as improvements here either.
-int fastUkeireTotal(const Counts& c, const EvContext* fixed = nullptr) {
-    if (fixed) return evUkeireTotal(c, *fixed);
+int fastUkeireTotal(const Counts& c) {
     const int base = shantenFastGated(c);
     int total = 0;
     Counts w = c;
@@ -106,13 +106,14 @@ int fastUkeireTotal(const Counts& c, const EvContext* fixed = nullptr) {
 }
 
 std::vector<DiscardEval> fastEvaluateDiscards(const Counts& c, const EvContext* fixed = nullptr) {
+    if (fixed) return fixedDiscardEvals(c, *fixed);
     std::vector<DiscardEval> out;
     Counts w = c;
     for (int i = 0; i < kTileTypes; ++i) {
         if (w[i] == 0) continue;
         w[i]--;
-        out.push_back({i, fixed ? evShanten(w, *fixed) : shantenFastGated(w),
-                       fastUkeireTotal(w, fixed)});
+        out.push_back({i, shantenFastGated(w),
+                       fastUkeireTotal(w)});
         w[i]++;
     }
     return out;
@@ -415,10 +416,7 @@ bool chooseNukiEv(const View& v, const Counts& hand, const EvProfile& profile) {
     if (profile.pon && !v.melds[v.self].empty()) {
         // Fixed sets rule out kokushi. The value estimator below is
         // closed-only, so the structural guard alone decides here.
-        const auto ctx = makeEvCtx(v, true);
-        Counts after = hand;
-        --after[kNorth];
-        cls = evShanten(after, ctx) <= evShanten(hand, ctx)
+        cls = fixedNukiGuard(hand, makeEvCtx(v, true))
                   ? NukiGuardClass::Pass : NukiGuardClass::StructuralReject;
     } else {
         cls = classifyNukiGuard(hand);
@@ -510,65 +508,6 @@ int evTurnsAhead(const View& v) {
     return std::max(1, std::min(12, t));
 }
 
-namespace {
-double ponLoss(const View& v, const PublicInfo& info, const Counts& visible,
-               const Counts& closed, int d) {
-    const int nuki = std::accumulate(v.nuki.begin(), v.nuki.end(), 0);
-    LossContext l{&info, v.self, v.dealer, visible, closed, v.drawable, v.honba,
-                  publicDoraBand(visible, v.doraIndicators, nuki)};
-    auto r = evaluateDiscardRisk(l, d);
-    if (!r.valid || !std::isfinite(r.L)) throw std::runtime_error("invalid L");
-    return r.L;
-}
-
-template<class Result>
-void checkPonEv(const Result& e) {
-    if (!std::isfinite(e.ev) || !std::isfinite(e.winProb) ||
-        !std::isfinite(e.winProbRon) || !std::isfinite(e.winProbTsumo))
-        throw std::runtime_error("nonfinite EV");
-}
-
-bool tenpaiAfterDiscard(Counts hand, int d, const EvContext& ctx) {
-    --hand.at(d);
-    return evShanten(hand, ctx) == 0;
-}
-
-struct PonValue {
-    int d = -1;
-    double a = 0, l = 0, call = 0;
-};
-
-int ponTurns(const View& v, const Counts& after, const EvContext& pon,
-             EvParams& p, int called) {
-    const int turns = evTurnsAhead(v);
-    const int common = commonRootTurns(after, pon, turns, p, called);
-    // Apply both caps just once, before evaluating either branch.
-    p.tierCapsEnabled = p.commonTurnCapEnabled = false;
-    return common >= 0 ? common : turns;
-}
-
-PonValue bestPonDiscard(const View& v, const PublicInfo& info, const Counts& after,
-                        const Counts& exposed, const EvContext& pon,
-                        const EvParams& p, int turns, int called,
-                        std::vector<int>* candidates = nullptr) {
-    PonValue b;
-    bool invalid = false;
-    auto ds = evaluateDiscardsEv(after, exposed, pon, p, turns, nullptr, nullptr, &invalid);
-    if (invalid) throw std::runtime_error("invalid pon root");
-    for (const auto& e : ds) {
-        if (e.tile == called) continue;
-        if (candidates) candidates->push_back(e.tile);
-        checkPonEv(e);
-        const double l = ponLoss(v, info, exposed, after, e.tile);
-        if (!std::isfinite(e.ev - l)) throw std::runtime_error("nonfinite pon");
-        if (b.d < 0 || e.ev - l > b.call)
-            b = {e.tile, e.ev, l, e.ev - l};
-    }
-    if (b.d < 0) throw std::runtime_error("no discard");
-    return b;
-}
-} // namespace
-
 Action EvPlayer::onDraw(const View& v) {
     const int pending = pendingDiscard_;
     pendingDiscard_ = -1;
@@ -586,9 +525,11 @@ Action EvPlayer::onDraw(const View& v) {
         Action discard;
         try {
             auto p = profile_.params;
-            const int turns = ponTurns(v, state.hand, ctx, p, v.ponCalledType);
-            auto best = bestPonDiscard(v, publicInfoOf(v), state.hand, visibleCounts(v),
-                                       ctx, p, turns, v.ponCalledType);
+            const int turns = ponTurns(evTurnsAhead(v), state.hand, ctx, p, v.ponCalledType);
+            const auto info = publicInfoOf(v);
+            LossContext loss{&info, v.self, v.dealer, visibleCounts(v), state.hand,
+                             v.drawable, v.honba};
+            auto best = bestPonDiscard(loss, ctx, p, turns, v.ponCalledType);
             discard = discardAction(best.d, false);
         } catch (const std::exception&) {
             discard = postPonDiscard(v, &ctx);
@@ -1106,39 +1047,20 @@ bool EvPlayer::decidePon(const View& v, int discarder, PhysTile tile) {
     ++census_.opportunities;
     const int t = tile.type;
     auto pass = makeEvCtx(v, true);
-    auto pon = pass;
-    pon.melds.push_back({MeldKind::Pon, {t, t, t}});
-    pon.redFives += tile.red;
-    // Approximate release on changed waits. The engine's retainPonWaits
-    // preserves missed tiles still waited on, but View lacks that set.
-    pon.furiten = false;
+    const auto info = publicInfoOf(v);
     const Counts hand = countsOf(v.hand), pub = visibleCounts(v);
-    Counts after = hand, exposed = pub;
-    after[t] -= 2;
-    exposed[t] += 2; // called tile already in river
-    const int reds = pass.closedReds[t];
-    // Kuikae forbids discarding t immediately. Consumption thus changes
-    // neither A (same total reds) nor L (type only) for any legal discard.
-    // Future red discards are outside the DP approximation.
-    std::vector<int> choices;
-    for (int r = std::max(0, 2 - hand[t] + reds); r <= std::min(2, reds); ++r)
-        choices.push_back(r);
-    // doPon takes plain copies first. Action has no consumption field.
+    const int nuki = std::accumulate(v.nuki.begin(), v.nuki.end(), 0);
+    LossContext loss{&info, v.self, v.dealer, pub, hand, v.drawable, v.honba,
+                     publicDoraBand(pub, v.doraIndicators, nuki)};
+    const auto r = decidePonEv(loss, pass, t, tile.red, profile_.params,
+                               evTurnsAhead(v), profile_.ponLogOut != nullptr);
+    const auto& pon = r.pon;
+    const auto& choices = r.redChoices;
+    const int before = r.before, bestSh = r.minShantenAfter;
+    const bool yakuhai = r.yakuhai, filter = r.filter;
     census_.redCandidates += choices.size();
-    pon.closedReds[t] -= choices.front();
-    const int before = evShanten(hand, pass);
-    int bestSh = 99;
-    for (int d = 0; d < kTileTypes; ++d) {
-        if (d == t || !after[d]) continue;
-        --after[d];
-        bestSh = std::min(bestSh, evShanten(after, pon));
-        ++after[d];
-    }
-    const bool yakuhai = t >= 31 || t == pass.seatWind || t == pass.roundWind;
-    const bool filter = bestSh <= 1 || yakuhai;
     census_.ponTenpai += bestSh == 0;
     census_.filterPass += filter;
-    const auto info = publicInfoOf(v);
     int rank = 1, threats = 0, dora = 0;
     double pi = 0;
     for (int i = 0; i < 3; ++i) if (i != v.self) {
@@ -1163,7 +1085,7 @@ bool EvPlayer::decidePon(const View& v, int discarder, PhysTile tile) {
         {"redFives", pass.redFives}, {"ponRedFives", pon.redFives}, {"nuki", v.nuki},
         {"threats", threats}, {"opponentPressure", pass.opponentPressure}, {"maxPi", pi},
         {"scores", v.scores}, {"rank", rank}, {"existingMelds", pass.melds.size()},
-        {"consumeRedCandidates", choices}, {"chosenConsumeRed", choices.front()},
+        {"consumeRedCandidates", choices}, {"chosenConsumeRed", r.consumeRed},
         {"filterPass", filter}, {"filterReason", bestSh == 0 ? "tenpai" :
             bestSh <= 1 ? "near" : yakuhai ? "yakuhai" : "far"},
         {"tempFuriten", v.selfTempFuriten}, {"margin", 0},
@@ -1175,60 +1097,44 @@ bool EvPlayer::decidePon(const View& v, int discarder, PhysTile tile) {
                      "evalOk", "failure", "sensitivityFailure", "nextLFailure", "riichiFailure"})
         j[key] = nullptr;
 
-    auto p = profile_.params;
-    auto evaluatePon = [&](int T, std::vector<int>* candidates = nullptr) {
-        return bestPonDiscard(v, info, after, exposed, pon, p, T, t, candidates);
-    };
-    int turns = 0;
-    double stay = 0;
-    bool ok = false, ponResponse = false;
+    const auto& p = r.params;
+    const int turns = r.turns;
+    const double stay = r.stay;
+    const bool ok = r.ok, ponResponse = profile_.pon && r.wouldPon();
     if (filter) {
-        const auto mainStart = Clock::now();
-        try {
-            turns = ponTurns(v, after, pon, p, t);
-            j["T"] = turns;
-            auto phase = Clock::now();
-            std::vector<int> candidates;
-            const auto b = evaluatePon(turns, profile_.ponLogOut ? &candidates : nullptr);
-            const double ponMs = ms(phase);
-            j["ponMs"] = ponMs;
-            census_.ponMs += ponMs;
-            phase = Clock::now();
-            const auto passValue = evaluateHand(hand, pub, pass, p, turns);
-            const double passMs = ms(phase);
-            if (profile_.ponLogOut) {
+        if (turns > 0) j["T"] = turns;
+        if (r.ponMs >= 0) {
+            j["ponMs"] = r.ponMs;
+            census_.ponMs += r.ponMs;
+        }
+        if (r.passMs >= 0) {
+            if (profile_.ponLogOut)
                 j.update(Json{{"ponMelds", pon.melds.size()}, {"passRiichi", pass.riichi},
-                              {"ponRiichi", pon.riichi}, {"discardCandidates", candidates},
+                              {"ponRiichi", pon.riichi}, {"discardCandidates", r.candidates},
                               {"ponClosedCalledReds", pon.closedReds[t]}});
-            }
-            j["passMs"] = passMs;
-            census_.passMs += passMs;
-            checkPonEv(passValue);
-            stay = passValue.ev;
-            const double diff = b.call - stay; // raw points, full L, zero margin
-            if (!std::isfinite(diff)) throw std::runtime_error("nonfinite diff");
-            j.update(Json{{"V_pon", b.call}, {"V_pass", stay}, {"diff", diff},
-                          {"discard", b.d}, {"A", b.a}, {"L", b.l}, {"wouldPon", diff > 0}});
-            const bool tenpai = tenpaiAfterDiscard(after, b.d, pon);
-            j["chosenDiscardTenpai"] = tenpai;
-            ok = true;
-            ponResponse = profile_.pon && diff > 0;
+            j["passMs"] = r.passMs;
+            census_.passMs += r.passMs;
+        }
+        if (ok) {
+            const auto& b = r.best;
+            j.update(Json{{"V_pon", b.call}, {"V_pass", stay}, {"diff", r.diff},
+                          {"discard", b.d}, {"A", b.a}, {"L", b.l}, {"wouldPon", r.wouldPon()}});
+            j["chosenDiscardTenpai"] = r.tenpai;
             if (ponResponse) {
                 pendingDiscard_ = b.d;
-                pendingTenpai_ = tenpai;
+                pendingTenpai_ = r.tenpai;
                 ++census_.responses;
             }
             ++census_.evalOk;
-            census_.wouldPon += diff > 0;
-            census_.wouldPonTenpai += diff > 0 && bestSh == 0;
-        } catch (const std::exception& e) {
-            j["failure"] = e.what();
+            census_.wouldPon += r.wouldPon();
+            census_.wouldPonTenpai += r.wouldPon() && bestSh == 0;
+        } else {
+            j["failure"] = r.failure;
             ++census_.evalFail;
         }
         j["evalOk"] = ok;
-        const double elapsed = ms(mainStart);
-        j["evalMs"] = elapsed;
-        census_.evalMs += elapsed;
+        j["evalMs"] = r.evalMs;
+        census_.evalMs += r.evalMs;
     }
 
     j["ponResponse"] = ponResponse;
@@ -1237,7 +1143,10 @@ bool EvPlayer::decidePon(const View& v, int discarder, PhysTile tile) {
         if (ok && turns >= 2) {
             ++census_.sensitivityAttempts;
             try {
-                const double call = evaluatePon(turns - 1).call;
+                auto branch = loss;
+                branch.ownHand = r.after;
+                branch.pub = r.exposed;
+                const double call = bestPonDiscard(branch, pon, p, turns - 1, t).call;
                 if (!std::isfinite(call - stay)) throw std::runtime_error("nonfinite diff");
                 j["V_pon_T1"] = call;
                 j["diff_T1"] = call - stay;
@@ -1252,7 +1161,7 @@ bool EvPlayer::decidePon(const View& v, int discarder, PhysTile tile) {
             double minL = 0;
             int next = -1;
             for (int d = 0; d < kTileTypes; ++d) if (hand[d]) {
-                double l = ponLoss(v, info, pub, hand, d);
+                double l = ponLoss(loss, d);
                 if (next < 0 || l < minL) { next = d; minL = l; }
             }
             if (next < 0) throw std::runtime_error("no next discard");

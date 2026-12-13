@@ -11,7 +11,7 @@ if(ipo_supported)
     set(CMAKE_INTERPROCEDURAL_OPTIMIZATION ON)
 endif()
 
-add_library(engine engine/nuki_value.cpp engine/shanten.cpp engine/score.cpp engine/legal.cpp
+add_library(engine engine/pon_decide.cpp engine/nuki_value.cpp engine/shanten.cpp engine/score.cpp engine/legal.cpp
     engine/ev.cpp engine/defense.cpp engine/defense_select.cpp)
 target_include_directories(engine PUBLIC engine)
 
