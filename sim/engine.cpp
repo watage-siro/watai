@@ -1240,6 +1240,12 @@ void Game::buildWall(uint64_t seed) {
     }
     std::mt19937_64 rng(seed);
     std::shuffle(tiles.begin(), tiles.end(), rng);
+    // FNV-1a over one byte per tile, independent of PhysTile padding.
+    out.wallHash = 14695981039346656037ULL;
+    for (const auto& tile : tiles) {
+        out.wallHash ^= (tile.type << 1) | int(tile.red);
+        out.wallHash *= 1099511628211ULL;
+    }
 }
 
 KyokuOutcome Game::playKyoku(int ordinal, uint64_t wallSeed,

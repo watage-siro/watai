@@ -6584,6 +6584,141 @@ static void testExhaustiveNorthTanki() {
     }
 }
 
+static void testOpenPon(int m, bool triple) {
+    using namespace sanma;
+    View v;
+    v.scores.fill(35000);
+    v.drawable = 6;
+    v.ownDraws = 10;
+    v.callsMade = m;
+    v.doraIndicators = {9};
+    for (int t = 31; t < 31 + m; ++t) {
+        v.melds[0].push_back({MeldKind::Pon, std::vector<PhysTile>(3, {t,false}), 2, t});
+        ++v.discardCounts[2][t];
+    }
+    constexpr int called = 13;
+    v.hand = {{13,true},{13,false},{24,false},{25,false},{27,false},{27,false},{0,false}};
+    if (triple) v.hand = {{13,true},{13,false},{13,false},{11,false},{15,false},{27,false},{27,false}};
+    if (m == 1) for (int t : {18,19,20}) v.hand.push_back({t,false});
+    v.rivers[1] = {{called,false}};
+    v.discardCounts[1][called] = 1;
+    std::ostringstream log;
+    auto p = evSimProfile();
+    p.pon = p.defense = true;
+    p.ponLogOut = &log;
+    EvPlayer player(p);
+    const auto response = player.onDiscard(v, 1, {called,false}, false);
+    const auto rows = parseLog(log.str());
+    check("open pon entered comparison", rows.size() == 1 && rows[0].at("filterPass") == true &&
+          rows[0].at("evalOk") == true && rows[0].at("T") == 2);
+    if (rows.size() != 1 || rows[0].at("evalOk") != true) return;
+    const auto& j = rows[0];
+    // Independent fixture context. No threats, nuki, own discards or furiten.
+    EvContext pass;
+    pass.seatWind = v.seatWind();
+    pass.roundWind = v.roundWind;
+    pass.junme = v.ownDraws;
+    pass.doraIndicators = v.doraIndicators;
+    pass.melds = toScoreMelds(v.melds[0]);
+    pass.redFives = pass.closedReds[called] = 1;
+    const auto hand = countsOf(v.hand);
+    auto params = p.params;
+    params.tierCapsEnabled = params.commonTurnCapEnabled = false; // T already capped
+    const auto stay = evaluateHand(hand, visibleCounts(v), pass, params, j.at("T").get<int>());
+    check("existing meld pass matches positive direct EV", int(v.hand.size()) == 13 - 3*m &&
+          stay.ev > 0 && j.at("V_pass") == stay.ev);
+    check("open branches keep melds and disable riichi", j.at("existingMelds") == m &&
+          j.at("ponMelds") == m+1 && j.at("passRiichi") == false && j.at("ponRiichi") == false);
+    check("open pass standard only", j.at("shantenBefore") == shantenStandardFor(hand, 4-m) &&
+          evShanten(hand, pass) == shantenStandardFor(hand, 4-m));
+
+    // Mirror the engine's plain-first consumption, including a retained red.
+    const int used = j.at("chosenConsumeRed");
+    const int first = triple ? 1 : 0;
+    v.melds[0].push_back({MeldKind::Pon, {{called,false},v.hand[first],v.hand[first+1]}, 1, called});
+    v.hand.erase(v.hand.begin()+first, v.hand.begin()+first+2);
+    v.rivers[1].clear();
+    ++v.callsMade;
+    v.ponCalledType = called;
+    v.hasDrawn = false;
+    check("plain-first red conserved", used == (triple ? 0 : 1) && used <= pass.closedReds[called] &&
+          j.at("ponClosedCalledReds") == redsOf(v.hand) && redsOfMelds(v.melds[0]) == used &&
+          j.at("ponRedFives") == 1 && redsOf(v.hand) + used == 1);
+    auto pon = pass;
+    pon.melds = toScoreMelds(v.melds[0]);
+    pon.closedReds[called] -= used;
+    auto after = countsOf(v.hand);
+    const auto state = legalStateFor(v);
+    std::vector<int> expected;
+    int best = 99;
+    for (int d = 0; d < kTileTypes; ++d) {
+        if (!isLegal(state, {DecisionWindow::Draw}, {LegalActionKind::Discard, d})) continue;
+        expected.push_back(d);
+        --after[d];
+        const int standard = shantenStandardFor(after, 3-m);
+        check("open pon standard only", evShanten(after, pon) == standard);
+        best = std::min(best, standard);
+        ++after[d];
+    }
+    auto actual = j.at("discardCandidates").get<std::vector<int>>();
+    std::sort(actual.begin(), actual.end());
+    check("all and only legal pon discards", !expected.empty() && actual == expected &&
+          after[called] == int(triple) && !std::binary_search(actual.begin(), actual.end(), called) &&
+          j.at("minShantenAfter") == best);
+    check("open pon executed", response.type == ActType::Pon && j.at("ponResponse") == true);
+    if (response.type != ActType::Pon) return;
+    const auto a = player.onDraw(v);
+    check("open pending discard legal and exact", a.type == ActType::Discard &&
+          a.tileType == j.at("discard") && a.tileType != called &&
+          std::binary_search(expected.begin(), expected.end(), a.tileType) &&
+          player.ponCensusCounters().executed == 1);
+}
+
+static void testPonWalls() {
+    // Short horizons keep the real EV response and engine transitions affordable.
+    auto run = [](uint64_t seed, bool on, std::ostringstream& log) {
+        auto p = evSimProfile();
+        p.pon = on;
+        p.params.tierCapShanten1 = p.params.tierCapShanten2 = 1;
+        p.params.cachePow2 = 17;
+        p.params.tierHighSlack = 0;
+        EvPlayer ev(p);
+        HeuristicPlayer a, b;
+        EngineOptions opt;
+        opt.validate = true;
+        opt.log = &log;
+        return playHanchan({&ev,&a,&b}, seed, opt);
+    };
+    // Shuffle order depends on the standard library. Require a witnessed
+    // divergence, checking every common wall even for pairs without calls.
+    for (uint64_t seed = 2; seed <= 6; ++seed) {
+        std::ostringstream offLog, onLog;
+        const auto off = run(seed, false, offLog), on = run(seed, true, onLog);
+        check("paired games legal", !off.violations && !on.violations && !off.fallbacks && !on.fallbacks);
+        const size_t common = std::min(off.kyoku.size(), on.kyoku.size());
+        for (size_t k = 0; k < common; ++k) {
+            const auto h = on.kyoku[k].wallHash;
+            check("same initial wall by ordinal", h && h == off.kyoku[k].wallHash &&
+                  (!k || h != on.kyoku[k-1].wallHash));
+        }
+        const auto a = parseLog(offLog.str()), b = parseLog(onLog.str());
+        size_t i = 0, reached = 0;
+        while (i < a.size() && i < b.size() && a[i] == b[i]) {
+            reached += b[i].at("type") == "start_kyoku";
+            ++i;
+        }
+        if (i == a.size() && i == b.size()) continue;
+        const bool called = i < b.size() && b[i].at("type") == "pon" && b[i].at("actor") == 0;
+        check("first divergence is executed EV pon", called);
+        if (called && reached > 0 && reached < common) {
+            std::printf("pon wall seed=%llu first pon ordinal=%zu common=%zu\n",
+                        static_cast<unsigned long long>(seed), reached-1, common);
+            return;
+        }
+    }
+    check("need common wall after executed pon", false);
+}
+
 static void testPonPolicy() {
     View v;
     v.drawable = 6;
@@ -6647,18 +6782,28 @@ static void testPonPolicy() {
         // W and 1m are dangerous. Either could be cut for tenpai, but
         // the only discard safe against both riichi hands breaks 123s.
         View threatened = v;
-        threatened.drawable = 1;
+        // Keep six tiles drawable so pon strictly beats passing.
         for (int s : {1, 2}) {
             threatened.riichi[s] = true;
             threatened.rivers[s].insert(threatened.rivers[s].begin(), {18, false});
             threatened.discardCounts[s][18] = 1;
         }
         EvPlayer cautious(p);
-        cautious.onDiscard(threatened, 1, {31,false}, false);
+        const auto response = cautious.onDiscard(threatened, 1, {31,false}, false);
         const auto decision = parseLog(log.str()).back();
         check("possible tenpai differs from chosen discard",
-              decision.at("ponTenpai") == true && decision.at("discard") == 18 &&
+              response.type == ActType::Pon && decision.at("ponTenpai") == true &&
+              decision.at("discard") == 18 &&
               decision.at("chosenDiscardTenpai") == false);
+        threatened.hand.erase(threatened.hand.begin(), threatened.hand.begin()+2);
+        threatened.rivers[1].pop_back();
+        threatened.melds[0].push_back({MeldKind::Pon, std::vector<PhysTile>(3, {31,false}), 1, 31});
+        threatened.callsMade = 1;
+        threatened.ponCalledType = 31;
+        const auto action = cautious.onDraw(threatened);
+        const auto& stats = cautious.ponCensusCounters();
+        check("possible tenpai but executed discard breaks it", action.type == ActType::Discard &&
+              action.tileType == 18 && stats.executed == 1 && stats.executedTenpai == 0);
     }
     v.hand.erase(v.hand.begin(), v.hand.begin()+2);
     v.rivers[1].clear();
@@ -6932,6 +7077,12 @@ int main() {
     if (want("Z")) testDefenseWiring();
     if (want("AB")) testPonCensus();
     if (want("AC")) testPonPolicy();
+    if (want("AD")) {
+        testOpenPon(1, false);
+        testOpenPon(2, false);
+        testOpenPon(2, true);
+    }
+    if (want("AE")) testPonWalls();
     if (want("AA")) {
         testRiichiDepositRonVoided();
         testRiichiDepositAcceptedOnPass();
