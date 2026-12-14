@@ -1270,7 +1270,8 @@ bool EvPlayer::decidePon(const View& v, int discarder, PhysTile tile) {
 Action EvPlayer::onDiscard(const View& v, int discarder, PhysTile tile, bool declaration) {
     if (!profile_.kanShadow) return onDiscardInner(v, discarder, tile);
     try {
-        profile_.kanShadow->discard(v, discarder, tile, declaration);
+        profile_.kanShadow->discard(v, discarder, tile, declaration, makeEvCtx(v, true),
+                                    profile_.params, profile_.pon);
         const Action action = onDiscardInner(v, discarder, tile);
         profile_.kanShadow->commit(action);
         return action;

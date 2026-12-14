@@ -71,7 +71,11 @@ int main() {
               a["rinshanNukiAvail"], "unseen and alternatives");
         check(a["diff"] == a["V_ankan"].get<double>() - a["V_discard"].get<double>(),
               "value difference");
+        check(!a["scanReused"] && b["scanReused"] && b["scanMs"] == 0 &&
+              a["V_discard"] == b["V_discard"] && b["evaluateDiscardsEvDiscard"] == 0,
+              "exact scan reuse");
         Fixture comparable;
+        v.drawable = 4;
         v.drawn = v.hand.back() = {29}; // no priority nuki
         EvPlayer(comparable.profile).onDraw(v);
         check(comparable.shadow.comparableTurns == 1 &&
@@ -147,6 +151,7 @@ int main() {
         auto v = draw({28,28,28,9,10,11,19,20,21,31,28});
         v.melds[0].push_back({MeldKind::Ankan, {{0},{0},{0},{0}}});
         v.doraIndicators = {33,33};
+        v.drawable = 4;
         // Ankan now retains menzen for scoring as well as legality.
         for (bool pon : {false, true}) {
             Fixture closed;
@@ -233,6 +238,7 @@ int main() {
         Fixture f;
         auto v = draw({0,9,10,11,18,19,20,24,25,26,31});
         v.melds[0].push_back({MeldKind::Pon, {{0},{0},{0}}, 1, 0});
+        v.drawable = 4;
         check(f.run(v)["kind"] == "kakan" && f.shadow.kakanOpp == 1 &&
               f.shadow.comparableKakanCandidates == 1, "independent kakan");
     }
@@ -247,6 +253,7 @@ int main() {
         EvPlayer(f.profile).onDiscard(v, 1, {9}, false);
         auto j = Json::parse(f.stream.str());
         check(f.shadow.daiminkanOpp == 1 && f.shadow.daiminkanRonAvail == 1 &&
+              j["ronPriority"] && !j.contains("V_pass") && f.shadow.daiminkanRonPriority == 1 &&
               j["currentAction"] == "ron" && j["daiminkanRonAvail"] && j["gapToSecond"] == 15000, "ron priority");
     }
     {
@@ -332,6 +339,8 @@ int main() {
             int t = p == 1 ? 17 : 0;
             v.melds[p].push_back({MeldKind::Pon, {{t},{t},{t}}, 0, t});
             auto s = legalStateFor(v);
+            check(!isLegal(s, {DecisionWindow::DiscardResponse, 11}, {LegalActionKind::Ron}),
+                  "ordinary discard lacks chankan yaku");
             check(!detail::winPoints(s, 11, false, false) &&
                   isLegal(s, window, {LegalActionKind::Ron}) &&
                   detail::winPoints(s, 11, false, true) == paymentsFor(1, 30, false, false, 0).total,
@@ -359,6 +368,30 @@ int main() {
               j["unseenTileAfter"] == 0 && j["rinshanWinCopies"] == 3, "red pon replacement");
         const double p = j["chankanP"], c = j["chankanC"], after = j["V_kakanAfter"];
         check(std::abs(j["V_kakan"].get<double>() + c - (1-p)*after) < 1e-8, "robbery first");
+        check(j.contains("V_currentTile") && j.contains("runId") && j["indicatorColumns"] > 0 &&
+              j["scanMs"] >= 0 && j["rinshanMs"] >= 0 && j["evaluateDiscardsEvDiscard"] == 1 &&
+              j["evaluateDiscardsEvKan"] == (red ? j["indicatorColumns"] : Json(0)),
+              "kakan accounting");
+        for (double factor : {1.5,2.0}) {
+            auto x = j[factor == 1.5 ? "chankan1_5x" : "chankan2x"];
+            const double value = (1-factor*p)*after-factor*c;
+            check(std::abs(x["V_kakan"].get<double>() - value) < 1e-8 &&
+                  x["flip"] == ((value > j["V_discard"].get<double>()) != j["wouldKakan"].get<bool>()) &&
+                  std::abs(x["margin"].get<double>() - (value-j["V_discard"].get<double>())) < 1e-8,
+                  "joint chankan sensitivity");
+        }
+        if (!red) {
+            auto info = publicInfoOf(v);
+            const auto pub = visibleCounts(v);
+            sanma::LossContext loss{&info, 0, 0, pub, countsOf(v.hand), v.drawable, 0,
+                                    sanma::publicDoraBand(pub, v.doraIndicators, 0)};
+            auto risk = sanma::evaluateDiscardRisk(loss, 13);
+            auto a = risk.opp[1], b = risk.opp[2];
+            const double both = a.p*b.p;
+            check(both > 0 && std::abs(p - (a.p+b.p-both)) < 1e-12 &&
+                  std::abs(c - ((a.p-both)*a.C + (b.p-both)*b.C + both*(a.C+b.C))) < 1e-8,
+                  "double ron union and both payments");
+        }
         if (red) check(p == 0 && c == 0 && j["V_kakan"] == after, "safe declaration");
         else check(p > 0 && c > 0, "nonzero declaration risk");
     }
@@ -454,6 +487,124 @@ int main() {
         auto j = empty.run(exhausted);
         check(j["bestDiscard"] == 29 && j["L_discard"] == 0 && j["A_discard"] == -2000,
               "self-exhausted wait settles as noten against two riichis");
+    }
+    {
+        // No completion within one draw. The safe 9 remains available
+        // after every replacement. Both branches end noten vs two 25% priors.
+        auto v = draw({27,27,27,27,9,11,13,15,17,18,20,22,24,26});
+        for (int p : {1,2}) ++v.discardCounts[p][9];
+        Fixture f;
+        f.profile.params.ronModel = false;
+        auto j = f.run(v);
+        check(j["rinshanWinCopies"] == 0 && j["L_discard"] == 0 && j["L_kan"] == 0 &&
+              j["A_discard"] == 0 && j["A_kan"] == -500 && j["diff"] == -500,
+              "D=3 DP omits exhaustive settlement");
+        check(j["terminalMismatch"] && !j["comparable"] && !f.shadow.comparableTurns &&
+              !f.shadow.comparableAnkanCandidates && !f.shadow.wouldAnkan, "D=3 excluded");
+    }
+    {
+        Fixture f;
+        auto j = f.run(tenpai);
+        check(j["terminalMismatch"] && !j["comparable"] && !f.shadow.wouldAnkan &&
+              !f.shadow.wouldAnkanComparable && !f.shadow.comparableTurns, "D=3 would excluded");
+    }
+    for (int d : {1,2}) {
+        for (double q : {0.18,0.36,0.54}) {
+            const auto m = detail::terminalMass(q, 0.36, 0.45, d);
+            const double ron = m.first + (1-m.first)*(m.last + m.only);
+            check(ron <= 0.45 + 1e-12 && m.survive >= 0 && std::abs(ron + m.survive - 1) < 1e-12 &&
+                  (q >= 0.45 ? m.only == 0 : m.only > 0), "mixed houtei cap");
+        }
+    }
+    {
+        // Force the unrelated red 5s out against two riichis. Exhaust
+        // the other 5s so no replacement can supply a plain copy.
+        auto v = draw({9,9,9,9,10,11,18,19,20,24,25,26,31,22});
+        v.drawable = 4;
+        v.honba = 10000;
+        for (int p : {1,2}) {
+            v.riichi[p] = true;
+            v.passedAfterRiichi[p][22] = true;
+        }
+        for (int p : {1,2,1}) v.rivers[p].push_back({22});
+        Fixture plain, red;
+        auto a = plain.run(v);
+        v.drawn.red = v.hand.back().red = true;
+        auto b = red.run(v);
+        check(a["bestDiscard"] == 22 && b["bestDiscard"] == 22 && b["L_kan"] == 0 &&
+              b["closedReds"][22] == 1 && b["closedRedsKan"][22] == 1 &&
+              b["redFivesAfter"] == 1 && b["redFivesBefore"] == 1 &&
+              a["V_ankan"] == b["V_ankan"] && b["diffRedFixed"] == a["diff"] &&
+              b["V_discard"] > a["V_discard"], "forced unrelated red discard sensitivity");
+        check((b["diffRedFixed"] > 0) == (a["diff"] > 0) &&
+              (b["diff"] > 0) == (a["diff"] > 0), "red bonus alone preserves sign in this fixture");
+    }
+    for (bool calledRed : {false,true}) {
+        auto v = draw({13,13,13,0,8,9,11,15,17,18,20,24,26});
+        v.hasDrawn = false;
+        v.drawn = {};
+        v.hand[0].red = !calledRed;
+        v.rivers[1].push_back({13,calledRed});
+        ++v.discardCounts[1][13];
+        v.drawable = 2;
+        auto run = [&](Fixture& f) {
+            EvPlayer(f.profile).onDiscard(v, 1, {13,calledRed}, false);
+            return Json::parse(f.stream.str());
+        };
+        Fixture skipped;
+        check(!run(skipped).contains("V_pass") && skipped.shadow.daiminkanOpp == 1 &&
+              !skipped.shadow.daiminkanEligible, "ineligible denominator");
+        v.scores = {20000,35000,50000};
+        Fixture f;
+        f.profile.pon = true;
+        auto j = run(f);
+        check(f.shadow.daiminkanShadowOk == 1 && !j["filter"] && j["eligibleLast"] &&
+              !j["eligibleSuukaikan"] && !j["ronPriority"] && j["V_current"] == j["V_pass"] &&
+              j["redFivesAfter"] == 1 && j["closedRedsAfter"] == 0 &&
+              j["indicatorColumns"] > 0 && j["chankanProb"] == 0 &&
+              j["diff"] == j["V_daiminkan"].get<double>() - std::max(j["V_pass"].get<double>(),j["V_pon"].get<double>()),
+              "legal filtered pon and delayed red daiminkan");
+        check(j["terminalMismatch"] && !f.shadow.wouldDaiminkan &&
+              !f.shadow.wouldDaiminkanVsCurrent, "daiminkan D<=3 excluded from would");
+        for (int t : {27,28,29}) v.melds[2].push_back({MeldKind::Ankan, {{t},{t},{t},{t}}});
+        v.doraIndicators = {33,33,33,33};
+        Fixture both;
+        auto b = run(both);
+        check(b["overlap"] && both.shadow.daiminkanOverlap == 1 && b["suukaikanPending"] &&
+              b["A_kan"] == 0 && b["indicatorColumns"] == 0 && b["V_current"] == b["V_pass"] &&
+              b["diffVsCurrent"] == b["V_daiminkan"].get<double>() - b["V_pass"].get<double>(),
+              "overlap and split abort");
+        v.scores = {35000,35000,35000};
+        Fixture split;
+        check(run(split)["eligibleSuukaikan"] && split.shadow.daiminkanShadowOk == 1, "split alone");
+        v.melds[0].swap(v.melds[2]);
+        v.hand.resize(4);
+        Fixture own;
+        check(!run(own)["eligible"], "own fourth excluded");
+    }
+    {
+        auto v = draw({31,31,31,9,10,11,18,19,20,24,25,26,29});
+        v.scores = {20000,35000,50000};
+        v.hasDrawn = false;
+        v.drawn = {};
+        v.rivers[1].push_back({31});
+        ++v.discardCounts[1][31];
+        for (bool enabled : {false,true}) {
+            Fixture f;
+            f.profile.pon = enabled;
+            auto off = f.profile;
+            off.kanShadow = nullptr;
+            auto action = EvPlayer(f.profile).onDiscard(v, 1, {31}, false);
+            auto j = Json::parse(f.stream.str());
+            check(action.type == EvPlayer(off).onDiscard(v, 1, {31}, false).type &&
+                  j["ponEnabled"] == enabled && j["filter"] && j["terminalMismatch"] &&
+                  j["rinshanWinCopies"] == 3 && !j["comparable"] &&
+                  j["V_current"] == (enabled && j["wouldPon"] ? j["V_pon"] : j["V_pass"]) &&
+                  j["wouldDaiminkan"] == (j["diff"] > 0) &&
+                  j["wouldDaiminkanVsCurrent"] == (j["diffVsCurrent"] > 0) &&
+                  !f.shadow.wouldDaiminkan && !f.shadow.wouldDaiminkanVsCurrent,
+                  "D=3 daiminkan raw comparison and policy parity");
+        }
     }
     std::cout << "kan shadow tests passed\n";
 }

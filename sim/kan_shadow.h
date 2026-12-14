@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstdint>
 #include <ostream>
 #include <nlohmann/json.hpp>
 #include "ev.h"
@@ -8,6 +9,10 @@
 namespace sim {
 
 namespace detail {
+struct TerminalMass {
+    double first, last, only, survive;
+};
+TerminalMass terminalMass(double ordinary, double houteiOnly, double cap, int remaining);
 struct Choice {
     int tile = -1;
     double attack = 0, loss = 0;
@@ -36,14 +41,23 @@ struct KanShadow {
     long kakanShadowOk = 0, kakanShadowFail = 0, wouldKakan = 0;
     double kakanDiffSum = 0, kakanDiffSqSum = 0;
 
-    explicit KanShadow(std::ostream& stream) : out(stream) {}
+    long daiminkanEligible = 0, daiminkanEligibleLast = 0, daiminkanEligibleSuukaikan = 0;
+    long daiminkanOverlap = 0, daiminkanRonPriority = 0;
+    long daiminkanShadowOk = 0, daiminkanShadowFail = 0;
+    long wouldDaiminkan = 0, wouldDaiminkanVsCurrent = 0;
+    double daiminkanDiffSum = 0, daiminkanDiffSqSum = 0;
+    double daiminkanCurrentDiffSum = 0, daiminkanCurrentDiffSqSum = 0;
+
+    explicit KanShadow(std::ostream& stream, std::uint64_t seed = 0) : out(stream), runId(seed) {}
     void draw(const View&, const sanma::EvContext&, const sanma::EvParams&);
-    void discard(const View&, int discarder, PhysTile, bool declaration);
+    void discard(const View&, int discarder, PhysTile, bool declaration,
+                 const sanma::EvContext&, const sanma::EvParams&, bool ponEnabled);
     void clearPending() noexcept { pending.clear(); }
     void commit(const Action&);
     void summary(std::ostream&) const;
 
 private:
+    std::uint64_t runId;
     long drawId = 0;
     std::vector<nlohmann::json> pending;
 };

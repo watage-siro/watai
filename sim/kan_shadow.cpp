@@ -6,6 +6,8 @@
 #include <chrono>
 #include <cmath>
 #include <numeric>
+#include <map>
+#include <optional>
 #include <nlohmann/json.hpp>
 
 namespace sim {
@@ -87,8 +89,37 @@ int detail::winPoints(const LegalState& s, int t, bool tsumo, bool situational) 
     return paymentsFor(han, fu, s.isDealer, tsumo, 0).total;
 }
 
+detail::TerminalMass detail::terminalMass(double ordinary, double houteiOnly, double cap, int remaining) {
+    // Reserve ordinary round mass first. Houtei-only waits share the remainder.
+    const double qRound = std::min(ordinary, cap);
+    auto half = [](double p) { return 1 - std::sqrt(1 - p); };
+    const double p = half(qRound), extra = half(std::min(houteiOnly, cap - qRound));
+    const double first = remaining == 2 ? p : 0;
+    // Last-discard probabilities are conditional on surviving the first.
+    return {first, p, extra, (1 - first) * (1 - p - extra)};
+}
+
 namespace {
 using detail::Choice;
+using Clock = std::chrono::steady_clock;
+double elapsed(Clock::time_point start) {
+    return std::chrono::duration<double, std::milli>(Clock::now() - start).count();
+}
+
+// Keep columns serial: engine/ev.cpp mutates shared SegTable instances
+// and static memo arrays. Independent Evaluators do not isolate those writes.
+struct ScanStats {
+    int columns = 0, discards = 0, hands = 0;
+    std::map<int, int> horizons;
+    Json values = Json::object();
+    Choice redFixed;
+    void write(Json& j, const std::string& branch) const {
+        auto& hist = j["effectiveTurns" + branch] = Json::object();
+        for (auto [t, count] : horizons) hist[std::to_string(t)] = count;
+        j["evaluateDiscardsEv" + branch] = discards;
+        j["evaluateHand" + branch] = hands;
+    }
+};
 
 LossContext lossFor(const View& v, const LegalState& s, const Counts& visible, PublicInfo& info) {
     info.seats[v.self].meldCount = int(s.melds.size());
@@ -148,25 +179,18 @@ double terminalAttack(LegalState s, int d, const Counts& visible, const EvContex
             aOnly += pr * finalPoints;
         }
     }
-    // Reserve the ordinary round mass first. Houtei-only waits share
-    // the remaining round cap proportionally and get just one discard.
-    const double qRound = std::min(q, params.ronTotalCap);
-    const double onlyRound = std::min(qOnly, params.ronTotalCap - qRound);
-    auto half = [](double p) { return 1 - std::sqrt(1 - p); };
-    const double p = half(qRound), extra = half(onlyRound);
-    const double scale = q > 0 ? p / q : 0;
-    // With two discards p + (1-p)*p = qRound, including the same
-    // proportional shrinkage of receipts. Only survivors see houtei.
-    const double first = remaining == 2 ? p : 0;
-    const double ron = first * (q > 0 ? a / q : 0) +
-        (1 - first) * (scale * last + (qOnly > 0 ? extra * aOnly / qOnly : 0));
-    const double survive = (1 - first) * (1 - p - extra);
+    const auto mass = detail::terminalMass(q, qOnly, params.ronTotalCap, remaining);
+    const double scale = q > 0 ? mass.last / q : 0;
+    const double ron = mass.first * (q > 0 ? a / q : 0) +
+        (1 - mass.first) * (scale * last + (qOnly > 0 ? mass.only * aOnly / qOnly : 0));
+    const double survive = mass.survive;
     return (1 - pAny) * (ron + survive * draw);
 }
 
 Choice scan(const View& v, const LegalState& s, const Counts& visible,
             const EvContext& ctx, const EvParams& params, int turns,
-            Choice* reach, bool abort, const Counts* indicators = nullptr) {
+            Choice* reach, bool abort, ScanStats& stats,
+            const Counts* indicators = nullptr, bool normal = false) {
     if (reach && indicators) throw std::logic_error("riichi scan with delayed indicators");
     auto info = publicInfoOf(v);
     const auto loss = lossFor(v, s, visible, info);
@@ -190,6 +214,7 @@ Choice scan(const View& v, const LegalState& s, const Counts& visible,
         auto c = ctx;
         auto pub = visible;
         if (ind >= 0) {
+            ++stats.columns;
             c.doraIndicators.push_back(ind);
             ++pub[ind]; // Remove this physical copy from the future pool.
         }
@@ -197,19 +222,45 @@ Choice scan(const View& v, const LegalState& s, const Counts& visible,
         std::vector<DiscardEv> evals;
         if (turns > 0) {
             bool invalid = false;
+            ++stats.discards;
             evals = evaluateDiscardsEv(s.hand, pub, c, params, turns, nullptr, &horizons, &invalid);
             if (invalid) throw std::runtime_error("invalid discard root");
         }
+        // Empty-meld DP freezes red count. Reprice only forced red drops
+        // with the same root horizons, leaving the reference scan intact.
+        std::vector<DiscardEv> adjusted;
         for (size_t i = 0; i < tiles.size(); ++i) {
             const int d = tiles[i];
             if (turns < 0) {
                 attacks[i].push_back(terminalAttack(s, d, pub, c, params, loss, probabilities[i]));
+                if (normal) stats.values[std::to_string(d)] = attacks[i].back() - losses[i];
                 continue;
             }
             const auto e = std::find_if(evals.begin(), evals.end(), [d](auto& x) { return x.tile == d; });
             if (e == evals.end()) throw std::runtime_error("missing legal discard");
             checkPonEv(*e);
+            ++stats.horizons[horizons[d]];
             attacks[i].push_back(e->ev);
+            if (normal) {
+                stats.values[std::to_string(d)] = e->ev - losses[i];
+                Choice corrected{d, e->ev, losses[i]};
+                if (c.melds.empty() && c.closedReds[d] == s.hand[d]) {
+                    if (adjusted.empty()) {
+                        auto fixed = c;
+                        --fixed.redFives;
+                        ++stats.discards;
+                        bool invalid = false;
+                        adjusted = evaluateDiscardsEv(s.hand, pub, fixed, params, turns, nullptr, nullptr, &invalid);
+                        if (invalid) throw std::runtime_error("invalid red sensitivity");
+                    }
+                    const auto it = std::find_if(adjusted.begin(), adjusted.end(), [d](auto& x) { return x.tile == d; });
+                    if (it == adjusted.end()) throw std::runtime_error("missing red discard");
+                    checkPonEv(*it);
+                    corrected.attack = it->ev;
+                }
+                if (stats.redFixed.tile < 0 || corrected.value() > stats.redFixed.value())
+                    stats.redFixed = corrected;
+            }
             // Only single-column menzen branches can declare riichi.
             if (!reach || !isLegal(s, drawWindow, {Kind::Riichi, d})) continue;
             auto hand = s.hand, after = pub;
@@ -222,6 +273,7 @@ Choice scan(const View& v, const LegalState& s, const Counts& visible,
                 --r.redFives;
             }
             r.riichi = true;
+            ++stats.hands;
             const auto a = evaluateHand(hand, after, r, params, horizons[d]);
             checkPonEv(a);
             // Net the deposit against attack, keeping L strictly discard risk.
@@ -259,8 +311,7 @@ void waits(Json& j, const char* key, const Shape& x, const EvContext& ctx, const
     j[key] = {{"types", types}, {"copies", copies}};
 }
 
-bool compareShape(Json& j, const LegalState& s, const EvContext& ctx,
-                  const LegalState& kan, const EvContext& post, const Counts& unseen) {
+Shape shapeBefore(Json& j, const LegalState& s, const EvContext& ctx, const Counts& unseen) {
     // Compare two 3n+1 hands. Before kan, maximize ukeire among minimum
     // shanten legal discards, independently of the value-maximizing choice.
     Shape before{99, -1, {}};
@@ -273,8 +324,13 @@ bool compareShape(Json& j, const LegalState& s, const EvContext& ctx,
             j["shapeDiscard"] = d;
         }
     }
-    const auto after = shape(kan.hand, post);
     waits(j, "waitBefore", before, ctx, unseen);
+    return before;
+}
+
+bool compareShape(Json& j, const Shape& before, const LegalState& kan,
+                  const EvContext& post, const Counts& unseen) {
+    const auto after = shape(kan.hand, post);
     waits(j, "waitAfter", after, post, unseen);
     j["shantenBefore"] = before.shanten;
     j["shantenAfter"] = after.shanten;
@@ -285,14 +341,29 @@ bool compareShape(Json& j, const LegalState& s, const EvContext& ctx,
     return after.shanten == before.shanten && after.ukeire >= before.ukeire - 2;
 }
 
-void evaluate(Json& j, const View& v, const LegalState& s, int t, bool added,
-              const EvContext& ctx, const EvParams& params) {
-    auto visible = visibleCounts(v);
+struct Baseline {
+    Json fields;
+    Counts visible{}, unseen{};
+    int n = 0, kanTurns = 0;
+    Shape before{};
+    Choice discard, reach;
+    ScanStats stats;
+};
+
+Baseline prepare(const View& v, const LegalState& s, const EvContext& ctx,
+                 const EvParams& params, bool response) {
+    Baseline b;
+    auto& j = b.fields;
+    b.visible = visibleCounts(v);
+    const auto& visible = b.visible;
+    j["closedReds"] = ctx.closedReds;
+    j["redFivesBefore"] = ctx.redFives;
     // Pre-discard sensitivity only, also for the delayed kakan flip.
     auto doraCounts = fullCounts(v.hand, v.melds[v.self]);
     doraCounts[kNorth] += s.nukidora;
-    Counts unseen{};
-    int n = 0, gain = 0;
+    auto& unseen = b.unseen;
+    int& n = b.n;
+    int gain = 0;
     for (int r = 0; r < kTileTypes; ++r) if (!isSanmaPhantom(r)) {
         unseen[r] = 4 - visible[r] - s.hand[r];
         if (unseen[r] < 0) throw std::runtime_error("negative unseen count");
@@ -309,14 +380,22 @@ void evaluate(Json& j, const View& v, const LegalState& s, int t, bool added,
         j["terminal" + branch] = !real;
         return dp;
     };
+    b.kanTurns = horizon("Kan", s.drawable - 1);
+    j["unseenTotal"] = n;
+    if (response) return b;
     const int turns = horizon("Discard", s.drawable);
-    const int kanTurns = horizon("Kan", s.drawable - 1);
-    j["turns"] = turns; // Compatibility alias for requested dpTurnsDiscard.
+    j["turns"] = turns;
     j["nukiAvail"] = isLegal(s, drawWindow, {Kind::Nuki});
     j["expDoraGain"] = double(gain) / n;
-    j["unseenTotal"] = n;
-    Choice reach;
-    const auto discard = scan(v, s, visible, ctx, params, turns, v.menzen() ? &reach : nullptr, false);
+    b.before = shapeBefore(j, s, ctx, unseen);
+    auto& reach = b.reach;
+    const auto start = Clock::now();
+    b.discard = scan(v, s, visible, ctx, params, turns,
+        v.menzen() ? &reach : nullptr, false, b.stats, nullptr, true);
+    j["scanMs"] = elapsed(start);
+    b.stats.write(j, "Discard");
+    j["_values"] = b.stats.values;
+    const auto& discard = b.discard;
     j["V_discard"] = discard.value();
     j["A_discard"] = discard.attack;
     j["L_discard"] = discard.loss;
@@ -324,6 +403,15 @@ void evaluate(Json& j, const View& v, const LegalState& s, int t, bool added,
     j["riichiAvail"] = reach.tile >= 0;
     if (reach.tile >= 0) j["V_riichi"] = reach.value();
 
+    return b;
+}
+
+void evaluate(Json& j, const View& v, const LegalState& s, int t, Kind kind,
+              const EvContext& ctx, const EvParams& params, const Baseline& b, bool red = false) {
+    const bool added = kind == Kind::Kakan, open = kind == Kind::Daiminkan;
+    auto visible = b.visible;
+    const auto& unseen = b.unseen;
+    const int n = b.n;
     auto kan = s;
     auto post = ctx;
     DiscardRisk robbery;
@@ -344,18 +432,27 @@ void evaluate(Json& j, const View& v, const LegalState& s, int t, bool added,
         --kan.hand[t];
         ++visible[t];
         if (post.closedReds[t] > kan.hand[t]) --post.closedReds[t];
+    } else if (open) {
+        kan.hand[t] -= 3;
+        visible[t] += 3; // The called tile is already in the river.
+        kan.melds.push_back({MeldKind::Daiminkan, {t,t,t,t}});
+        post.closedReds[t] = 0;
+        post.redFives += red;
+        kan.redFives = post.redFives;
+        kan.hasDrawn = true;
     } else {
         kan.hand[t] -= 4;
         visible[t] += 4;
         kan.melds.push_back({MeldKind::Ankan, {t,t,t,t}});
         post.closedReds[t] = 0;
     }
-    j["chankanProb"] = robbery.pAny;
+    j["chankanProb"] = added ? robbery.pAny : 0.0;
     const int remaining = 4 - visible[t] - kan.hand[t];
     if (remaining != 0 || kan.hand[t] < 0) throw std::runtime_error("invalid kan pool");
     j["unseenTileAfter"] = remaining;
     j["meldCountAfter"] = kan.melds.size();
     j["redFivesAfter"] = post.redFives;
+    j["closedRedsKan"] = post.closedReds;
     j["closedRedsAfter"] = post.closedReds[t];
     ++kan.kansBy[v.self];
     ++kan.callsMade;
@@ -371,7 +468,9 @@ void evaluate(Json& j, const View& v, const LegalState& s, int t, bool added,
     // the EV draw pool, future fives are type-only.
     post.melds = kan.melds;
     post.furiten = kan.riichiFuriten;
-    j["shapeKept"] = compareShape(j, s, ctx, kan, post, unseen);
+    if (!open) j["shapeKept"] = compareShape(j, b.before, kan, post, unseen);
+    ScanStats stats;
+    const auto start = Clock::now();
     double attack = 0, loss = 0, reachValue = 0;
     int wins = 0, reachCopies = 0;
     bool nuki = false, another = false;
@@ -392,8 +491,9 @@ void evaluate(Json& j, const View& v, const LegalState& s, int t, bool added,
         auto indicators = unseen;
         --indicators[r];
         Choice riichi;
-        auto best = scan(v, next, visible, post, params, kanTurns,
-                         v.menzen() && !added ? &riichi : nullptr, abort, added ? &indicators : nullptr);
+        auto best = scan(v, next, visible, post, params, b.kanTurns,
+                         v.menzen() && !added && !open ? &riichi : nullptr, abort, stats,
+                         added || open ? &indicators : nullptr);
         if (riichi.tile >= 0 && riichi.value() > best.value()) {
             best = riichi;
             reachCopies += unseen[r];
@@ -402,6 +502,9 @@ void evaluate(Json& j, const View& v, const LegalState& s, int t, bool added,
         attack += unseen[r] * best.attack;
         loss += unseen[r] * best.loss;
     }
+    j["rinshanMs"] = elapsed(start);
+    j["indicatorColumns"] = stats.columns;
+    stats.write(j, "Kan");
     j["rinshanNukiAvail"] = nuki;
     j["rinshanKanAvail"] = another;
     j["rinshanWinCopies"] = wins;
@@ -413,19 +516,37 @@ void evaluate(Json& j, const View& v, const LegalState& s, int t, bool added,
         // Declaration risk enters exactly once, before the replacement draw.
         attack *= 1 - robbery.pAny;
         loss = robbery.L + (1 - robbery.pAny) * loss;
-    } else {
+    } else if (!open) {
         j["riichiAnkanMass"] = double(reachCopies) / n;
         // Conditional mean in points. Multiply by riichiAnkanMass for
         // the contribution across all replacement draws.
         if (reachCopies) j["V_riichiAnkan"] = reachValue / reachCopies;
     }
     const double value = attack - loss;
-    const double diff = value - discard.value();
-    const double vsBest = reach.tile < 0 ? diff : value - std::max(discard.value(), reach.value());
-    if (!std::isfinite(diff * diff)) throw std::runtime_error("nonfinite diff");
     j["A_kan"] = attack;
     j["L_kan"] = loss;
+    if (open) {
+        j["V_daiminkan"] = value;
+        return;
+    }
+    const auto discard = b.discard, reach = b.reach;
+    const double best = reach.tile < 0 ? discard.value() : std::max(discard.value(), reach.value());
+    const double diff = value - discard.value(), vsBest = value - best;
+    if (!std::isfinite(diff * diff)) throw std::runtime_error("nonfinite diff");
     j[added ? "V_kakan" : "V_ankan"] = value;
+    j["diffRedFixed"] = value - (b.stats.redFixed.tile < 0 ? discard : b.stats.redFixed).value();
+    if (added) {
+        const double after = j.at("V_kakanAfter");
+        j["flipMargin"] = vsBest; // extra C + extra p * V_after in points to reach equality
+        for (double factor : {1.5, 2.0}) {
+            const double p = std::min(1.0, factor * robbery.pAny);
+            const double c = robbery.L * (robbery.pAny > 0 ? p / robbery.pAny : factor);
+            const double scaled = (1 - p) * after - c;
+            j[factor == 1.5 ? "chankan1_5x" : "chankan2x"] = {
+                {"p", p}, {"C", c}, {"V_kakan", scaled}, {"flip", (scaled > best) != (vsBest > 0)},
+                {"margin", vsBest - ((c - robbery.L) + (p - robbery.pAny) * after)}};
+        }
+    }
     j["diff"] = diff;
     j["diffVsBest"] = vsBest;
     j[added ? "wouldKakan" : "wouldAnkan"] = vsBest > 0;
@@ -454,6 +575,7 @@ const char* actionName(ActType a) {
 void KanShadow::draw(const View& v, const EvContext& ctx, const EvParams& params) {
     ++drawId;
     const auto s = legalStateFor(v);
+    std::optional<Baseline> baseline;
     bool ankan = false, kakan = false;
     for (auto a : legalActions(s, drawWindow)) {
         const bool added = a.kind == Kind::Kakan;
@@ -461,22 +583,33 @@ void KanShadow::draw(const View& v, const EvContext& ctx, const EvParams& params
         ankan |= !added;
         kakan |= added;
         auto j = opportunity(v, s, added ? "kakan" : "ankan", a.tileType);
+        // At D=3 only the replacement branch has exhaustive settlement.
+        // Preserve raw signs for audit, but never count them as recommendations.
+        const bool mismatch = s.drawable == 3;
+        j["terminalMismatch"] = mismatch;
         if (s.riichi) {
             ++riichiAnkanOpp;
         } else {
             ++(added ? kakanOpp : ankanOpp);
-            using Clock = std::chrono::steady_clock;
             const auto start = Clock::now();
             try {
-                evaluate(j, v, s, a.tileType, added, ctx, params);
+                const bool reused = baseline.has_value();
+                if (!reused) baseline = prepare(v, s, ctx, params, false);
+                j.update(baseline->fields);
+                j["scanReused"] = reused;
+                if (reused) {
+                    j["scanMs"] = 0;
+                    j["evaluateDiscardsEvDiscard"] = j["evaluateHandDiscard"] = 0;
+                }
+                evaluate(j, v, s, a.tileType, a.kind, ctx, params, *baseline);
                 const double diff = j.at("diff").get<double>();
                 (added ? kakanDiffSum : diffSum) += diff;
                 (added ? kakanDiffSqSum : diffSqSum) += diff * diff;
                 if (added) {
-                    wouldKakan += j.at("wouldKakan").get<bool>();
+                    wouldKakan += !mismatch && j.at("wouldKakan").get<bool>();
                     ++kakanShadowOk;
                 } else {
-                    wouldAnkan += j.at("wouldAnkan").get<bool>();
+                    wouldAnkan += !mismatch && j.at("wouldAnkan").get<bool>();
                     shapeKept += j.at("shapeKept").get<bool>();
                     disagreeSimple += j.at("disagreeSimple").get<bool>();
                     ++shadowOk;
@@ -502,13 +635,21 @@ void KanShadow::commit(const Action& action) {
     const bool response = pending.front().at("kind") == "daiminkan";
     const bool priority = action.type == ActType::Tsumo || action.type == ActType::Kyushu ||
                           action.type == ActType::Nuki || action.type == ActType::Ron;
-    const bool comparable = !response && !pending.front().at("riichi").get<bool>() &&
+    const bool comparable = !response && !pending.front().value("terminalMismatch", false) &&
+                            !pending.front().at("riichi").get<bool>() &&
                             (action.type == ActType::Discard || action.type == ActType::Riichi);
     comparableTurns += comparable;
     priorityTurns += !response && priority;
     for (auto& j : pending) {
         // Negative response IDs keep the draw sequence gap-free.
         j["decisionId"] = response ? -daiminkanOpp : drawId;
+        j["runId"] = runId;
+        if (j.contains("_values")) {
+            const auto key = std::to_string(action.tileType);
+            if ((action.type == ActType::Discard || action.type == ActType::Riichi) &&
+                j["_values"].contains(key)) j["V_currentTile"] = j["_values"][key];
+            j.erase("_values");
+        }
         j["candidateCount"] = pending.size();
         j["currentAction"] = actionName(action.type);
         j["currentTile"] = action.tileType;
@@ -525,7 +666,8 @@ void KanShadow::commit(const Action& action) {
     pending.clear();
 }
 
-void KanShadow::discard(const View& v, int discarder, PhysTile tile, bool declaration) {
+void KanShadow::discard(const View& v, int discarder, PhysTile tile, bool declaration,
+                        const EvContext& ctx, const EvParams& params, bool ponEnabled) {
     const auto s = legalStateFor(v);
     const WindowContext w{DecisionWindow::DiscardResponse, tile.type, tile.red, declaration};
     if (!isLegal(s, w, {Kind::Daiminkan})) return;
@@ -537,13 +679,86 @@ void KanShadow::discard(const View& v, int discarder, PhysTile tile, bool declar
     j["discarder"] = discarder;
     auto scores = v.scores;
     std::sort(scores.begin(), scores.end());
-    j["gapToSecond"] = scores[1] - s.score;
+    const int gap = scores[1] - s.score;
+    const bool last = j.at("rank") == 3 && gap >= 15000;
+    const bool split = j.at("totalKans") == 3 && s.kansBy[v.self] < 3;
+    const bool eligible = last || split;
+    // Pon/pass keep a DP horizon of at least 1, while daiminkan enters
+    // terminal settlement at drawable <= 3. Exclude those comparisons.
+    const bool mismatch = s.drawable <= 3;
+    j["terminalMismatch"] = mismatch;
+    daiminkanEligible += eligible;
+    daiminkanEligibleLast += last;
+    daiminkanEligibleSuukaikan += split;
+    daiminkanOverlap += last && split;
+    daiminkanRonPriority += ron;
+    j.update({{"gapToSecond", gap}, {"eligible", eligible}, {"eligibleLast", last},
+              {"eligibleSuukaikan", split}, {"overlap", last && split}, {"ronPriority", ron},
+              {"ponEnabled", ponEnabled}, {"calledRed", tile.red}});
+    if (split) j["requiresHanchanComparison"] = true;
+    // Zero continuation for a split fourth kan is a hand-level convention.
+    // Adoption needs a separate hanchan comparison including the next deal.
+    if (eligible && !ron) {
+        const auto start = Clock::now();
+        try {
+            if (!isLegal(s, w, {Kind::Pon}) || !isLegal(s, w, {Kind::Pass}))
+                throw std::runtime_error("missing legal alternative");
+            const auto b = prepare(v, s, ctx, params, true);
+            j.update(b.fields);
+            auto info = publicInfoOf(v);
+            const auto loss = lossFor(v, s, b.visible, info);
+            const auto pon = decidePonEv(loss, ctx, tile.type, tile.red, params,
+                                         evTurnsAhead(v), false, true);
+            j["filter"] = pon.filter;
+            if (!pon.ok) throw std::runtime_error(pon.failure);
+            const double current = ponEnabled && pon.filter && pon.wouldPon() ? pon.best.call : pon.stay;
+            j["V_pass"] = pon.stay;
+            j["V_pon"] = pon.best.call;
+            j["ponTurns"] = pon.turns;
+            j["wouldPon"] = pon.wouldPon();
+            j["V_current"] = current;
+            evaluate(j, v, s, tile.type, Kind::Daiminkan, ctx, params, b, tile.red);
+            const double value = j.at("V_daiminkan");
+            const double diff = value - std::max(pon.stay, pon.best.call);
+            const double vsCurrent = value - current;
+            if (!std::isfinite(diff * diff + vsCurrent * vsCurrent))
+                throw std::runtime_error("nonfinite daiminkan comparison");
+            j["diff"] = diff;
+            j["diffVsCurrent"] = vsCurrent;
+            j["wouldDaiminkan"] = diff > 0;
+            j["wouldDaiminkanVsCurrent"] = vsCurrent > 0;
+            wouldDaiminkan += !mismatch && diff > 0;
+            wouldDaiminkanVsCurrent += !mismatch && vsCurrent > 0;
+            daiminkanDiffSum += diff;
+            daiminkanDiffSqSum += diff * diff;
+            daiminkanCurrentDiffSum += vsCurrent;
+            daiminkanCurrentDiffSqSum += vsCurrent * vsCurrent;
+            ++daiminkanShadowOk;
+        } catch (const std::exception& e) {
+            j["failure"] = e.what();
+            ++daiminkanShadowFail;
+        }
+        j["ms"] = elapsed(start);
+    }
     pending.push_back(std::move(j));
 }
 
 void KanShadow::summary(std::ostream& os) const {
     os << "kanShadow ankanOpp=" << ankanOpp << " riichiAnkanOpp=" << riichiAnkanOpp
        << " kakanOpp=" << kakanOpp << " daiminkanOpp=" << daiminkanOpp
+       << " daiminkanEligible=" << daiminkanEligible
+       << " daiminkanEligibleLast=" << daiminkanEligibleLast
+       << " daiminkanEligibleSuukaikan=" << daiminkanEligibleSuukaikan
+       << " daiminkanOverlap=" << daiminkanOverlap
+       << " daiminkanRonPriority=" << daiminkanRonPriority
+       << " daiminkanShadowOk=" << daiminkanShadowOk
+       << " daiminkanShadowFail=" << daiminkanShadowFail
+       << " wouldDaiminkan=" << wouldDaiminkan
+       << " wouldDaiminkanVsCurrent=" << wouldDaiminkanVsCurrent
+       << " daiminkanDiffSum=" << daiminkanDiffSum
+       << " daiminkanDiffSqSum=" << daiminkanDiffSqSum
+       << " daiminkanCurrentDiffSum=" << daiminkanCurrentDiffSum
+       << " daiminkanCurrentDiffSqSum=" << daiminkanCurrentDiffSqSum
        << " daiminkanRonAvail=" << daiminkanRonAvail << " shadowOk=" << shadowOk
        << " shadowFail=" << shadowFail << " wouldAnkan=" << wouldAnkan
        << " shapeKept=" << shapeKept << " disagreeSimple=" << disagreeSimple

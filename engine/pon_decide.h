@@ -32,7 +32,7 @@ struct PonDecision {
 // loss.ownHand is the closed hand, pass includes all existing melds.
 PonDecision decidePonEv(const LossContext& loss, const EvContext& pass,
                         int called, bool red, EvParams params, int turns,
-                        bool logCandidates = false);
+                        bool logCandidates = false, bool evaluateFiltered = false);
 
 int ponTurns(int turns, const Counts& after, const EvContext& pon,
              EvParams& params, int called);

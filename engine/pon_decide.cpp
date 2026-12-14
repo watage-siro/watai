@@ -64,7 +64,7 @@ PonValue bestPonDiscard(LossContext loss, const EvContext& pon, const EvParams& 
 }
 
 PonDecision decidePonEv(const LossContext& loss, const EvContext& pass,
-                        int t, bool red, EvParams p, int horizon, bool logCandidates) {
+                        int t, bool red, EvParams p, int horizon, bool logCandidates, bool evaluateFiltered) {
     using Clock = std::chrono::steady_clock;
     auto ms = [](Clock::time_point t) {
         return std::chrono::duration<double, std::milli>(Clock::now() - t).count();
@@ -107,7 +107,7 @@ PonDecision decidePonEv(const LossContext& loss, const EvContext& pass,
     result.filter = bestSh <= 1 || yakuhai;
     result.minShantenAfter = bestSh;
     result.yakuhai = yakuhai;
-    if (!result.filter) return result;
+    if (!result.filter && !evaluateFiltered) return result; // Shadow may price all legal calls.
 
     const auto start = Clock::now();
     try {

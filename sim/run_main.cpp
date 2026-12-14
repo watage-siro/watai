@@ -253,7 +253,7 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "cannot open kan shadow log: %s\n", kanPath.c_str());
             return 2;
         }
-        liveProfile.kanShadow = simProfile.kanShadow = &kan.emplace(*kanFile);
+        liveProfile.kanShadow = simProfile.kanShadow = &kan.emplace(*kanFile, seed);
     }
     std::ofstream ponFile, ponLogFile;
     if (!ponLogPath.empty()) {
