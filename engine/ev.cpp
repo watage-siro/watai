@@ -1642,8 +1642,24 @@ std::vector<DiscardEv> evaluateDiscardsEv(const Counts& hand,
     std::vector<DiscardEv> out;
     EvStats accStats;
     bool haveStats = false;
-    std::optional<FlatEvCache> workspace;
-    ScoreCaches scoreWorkspace;
+    // A nested evaluation must neither invalidate the outer generation
+    // nor clear its sibling score cache. Release the lease even on throw.
+    struct Workspace {
+        std::optional<FlatEvCache> memo;
+        int pow2 = 0;
+        ScoreCaches scores;
+        bool busy = false;
+    };
+    static thread_local Workspace cached;
+    std::optional<Workspace> nested;
+    Workspace& ws = cached.busy ? nested.emplace() : cached;
+    struct Lease {
+        Workspace& ws;
+        ~Lease() { ws.busy = false; }
+    } lease{ws};
+    ws.busy = true;
+    ws.scores.tsumo.clear();
+    ws.scores.ron.clear();
     for (int d = 0; d < kTileTypes; ++d) {
         if (hand[d] == 0) continue;
         Counts h13 = hand;
@@ -1673,9 +1689,12 @@ std::vector<DiscardEv> evaluateDiscardsEv(const Counts& hand,
             --ctxAfter.redFives;
             --ctxAfter.closedReds[d];
         }
-        if (!workspace) workspace.emplace(params.cachePow2);
-        Evaluator evD(visAfter, ctxAfter, params, &*workspace,
-                      dropsRed ? nullptr : &scoreWorkspace);
+        if (!ws.memo || ws.pow2 != params.cachePow2) {
+            ws.memo.emplace(params.cachePow2);
+            ws.pow2 = params.cachePow2;
+        }
+        Evaluator evD(visAfter, ctxAfter, params, &*ws.memo,
+                      dropsRed ? nullptr : &ws.scores);
         const int effT = sharedTurns >= 0
                              ? sharedTurns
                              : tierTurns(sh13[d], baseTurns, params);

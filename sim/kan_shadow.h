@@ -2,6 +2,8 @@
 
 #include <cstdint>
 #include <ostream>
+#include <utility>
+#include <vector>
 #include <nlohmann/json.hpp>
 #include "ev.h"
 #include "sim_types.h"
@@ -9,6 +11,10 @@
 namespace sim {
 
 namespace detail {
+// Empty means exact enumeration after consuming the rinshan tile.
+using IndicatorSample = std::vector<std::pair<int, double>>;
+IndicatorSample sampleIndicators(const sanma::Counts& unseen, int k);
+
 struct TerminalMass {
     double first, last, only, survive;
 };
@@ -48,7 +54,8 @@ struct KanShadow {
     double daiminkanDiffSum = 0, daiminkanDiffSqSum = 0;
     double daiminkanCurrentDiffSum = 0, daiminkanCurrentDiffSqSum = 0;
 
-    explicit KanShadow(std::ostream& stream, std::uint64_t seed = 0) : out(stream), runId(seed) {}
+    explicit KanShadow(std::ostream& stream, std::uint64_t seed = 0, int sampleK = 0)
+        : out(stream), runId(seed), indicatorSampleK(sampleK) {}
     void draw(const View&, const sanma::EvContext&, const sanma::EvParams&);
     void discard(const View&, int discarder, PhysTile, bool declaration,
                  const sanma::EvContext&, const sanma::EvParams&, bool ponEnabled);
@@ -58,6 +65,7 @@ struct KanShadow {
 
 private:
     std::uint64_t runId;
+    int indicatorSampleK;
     long drawId = 0;
     std::vector<nlohmann::json> pending;
 };

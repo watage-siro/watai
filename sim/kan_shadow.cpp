@@ -44,6 +44,52 @@ Json opportunity(const View& v, const LegalState& s, const char* kind, int tile)
 
 } // namespace
 
+detail::IndicatorSample detail::sampleIndicators(const Counts& unseen, int k) {
+    if (k <= 0) return {};
+    // Singletons could be exhausted by a replacement draw. Use only
+    // columns valid for every draw, or fall back to exact enumeration.
+    std::vector<int> types;
+    int total = 0, mass = 0, columns = 0;
+    for (int i = 0; i < kTileTypes; ++i) {
+        total += unseen[i];
+        columns += unseen[i] > 0;
+        if (unseen[i] >= 2) {
+            types.push_back(i);
+            mass += unseen[i];
+        }
+    }
+    if (k >= columns || k > int(types.size())) return {};
+    std::stable_sort(types.begin(), types.end(), [&](int a, int b) {
+        return unseen[a] > unseen[b]; // ties in tile order
+    });
+
+    IndicatorSample sample;
+    int selected = 0;
+    auto take = [&](int t) {
+        sample.emplace_back(t, unseen[t]);
+        selected += unseen[t];
+    };
+    // Include certainty units first so no column spans two midpoints.
+    int slots = k, first = 0;
+    while (slots && unseen[types[first]] * slots >= mass) {
+        const int t = types[first++];
+        take(t);
+        mass -= unseen[t];
+        --slots;
+    }
+    // Midpoints (2j+1)/(2*slots), using half-open cumulative intervals.
+    int cumulative = 0, j = 0;
+    for (int i = first; j < slots; ++i) {
+        cumulative += unseen[types[i]];
+        if (2 * slots * cumulative > (2 * j + 1) * mass) {
+            take(types[i]);
+            ++j;
+        }
+    }
+    for (auto& col : sample) col.second = col.second * total / selected;
+    return sample;
+}
+
 detail::Choice detail::bestAverage(const std::vector<int>& tiles,
                                     const std::vector<std::vector<double>>& attacks,
                                     const std::vector<double>& weights,
@@ -190,7 +236,8 @@ double terminalAttack(LegalState s, int d, const Counts& visible, const EvContex
 Choice scan(const View& v, const LegalState& s, const Counts& visible,
             const EvContext& ctx, const EvParams& params, int turns,
             Choice* reach, bool abort, ScanStats& stats,
-            const Counts* indicators = nullptr, bool normal = false) {
+            const Counts* indicators = nullptr, bool normal = false,
+            const detail::IndicatorSample& sample = {}) {
     if (reach && indicators) throw std::logic_error("riichi scan with delayed indicators");
     auto info = publicInfoOf(v);
     const auto loss = lossFor(v, s, visible, info);
@@ -209,7 +256,7 @@ Choice scan(const View& v, const LegalState& s, const Counts& visible,
         for (auto& row : attacks) row.push_back(0);
         return detail::bestAverage(tiles, attacks, {1}, losses);
     }
-    auto column = [&](int ind, int weight) {
+    auto column = [&](int ind, double weight) {
         weights.push_back(weight);
         auto c = ctx;
         auto pub = visible;
@@ -281,7 +328,9 @@ Choice scan(const View& v, const LegalState& s, const Counts& visible,
             if (reach->tile < 0 || candidate.value() > reach->value()) *reach = candidate;
         }
     };
-    if (indicators) {
+    if (!sample.empty()) {
+        for (auto [tile, weight] : sample) column(tile, weight);
+    } else if (indicators) {
         // Sanma indicator -> dora is bijective on live types. Group copies
         // by indicator type, preserving pool depletion. L and its dora band
         // were frozen above, before the flip. Maximize only after averaging.
@@ -407,7 +456,8 @@ Baseline prepare(const View& v, const LegalState& s, const EvContext& ctx,
 }
 
 void evaluate(Json& j, const View& v, const LegalState& s, int t, Kind kind,
-              const EvContext& ctx, const EvParams& params, const Baseline& b, bool red = false) {
+              const EvContext& ctx, const EvParams& params, const Baseline& b,
+              int sampleK, bool red = false) {
     const bool added = kind == Kind::Kakan, open = kind == Kind::Daiminkan;
     auto visible = b.visible;
     const auto& unseen = b.unseen;
@@ -472,6 +522,9 @@ void evaluate(Json& j, const View& v, const LegalState& s, int t, Kind kind,
     ScanStats stats;
     const auto start = Clock::now();
     double attack = 0, loss = 0, reachValue = 0;
+    const auto sample = detail::sampleIndicators(unseen, (added || open) && !abort ? sampleK : 0);
+    j["indicatorSampled"] = !sample.empty();
+    j["indicatorSampleColumns"] = sample.size();
     int wins = 0, reachCopies = 0;
     bool nuki = false, another = false;
     for (int r = 0; r < kTileTypes; ++r) if (unseen[r]) {
@@ -493,7 +546,7 @@ void evaluate(Json& j, const View& v, const LegalState& s, int t, Kind kind,
         Choice riichi;
         auto best = scan(v, next, visible, post, params, b.kanTurns,
                          v.menzen() && !added && !open ? &riichi : nullptr, abort, stats,
-                         added || open ? &indicators : nullptr);
+                         added || open ? &indicators : nullptr, false, sample);
         if (riichi.tile >= 0 && riichi.value() > best.value()) {
             best = riichi;
             reachCopies += unseen[r];
@@ -583,6 +636,7 @@ void KanShadow::draw(const View& v, const EvContext& ctx, const EvParams& params
         ankan |= !added;
         kakan |= added;
         auto j = opportunity(v, s, added ? "kakan" : "ankan", a.tileType);
+        j["indicatorSampleK"] = indicatorSampleK;
         // At D=3 only the replacement branch has exhaustive settlement.
         // Preserve raw signs for audit, but never count them as recommendations.
         const bool mismatch = s.drawable == 3;
@@ -601,7 +655,7 @@ void KanShadow::draw(const View& v, const EvContext& ctx, const EvParams& params
                     j["scanMs"] = 0;
                     j["evaluateDiscardsEvDiscard"] = j["evaluateHandDiscard"] = 0;
                 }
-                evaluate(j, v, s, a.tileType, a.kind, ctx, params, *baseline);
+                evaluate(j, v, s, a.tileType, a.kind, ctx, params, *baseline, indicatorSampleK);
                 const double diff = j.at("diff").get<double>();
                 (added ? kakanDiffSum : diffSum) += diff;
                 (added ? kakanDiffSqSum : diffSqSum) += diff * diff;
@@ -673,6 +727,7 @@ void KanShadow::discard(const View& v, int discarder, PhysTile tile, bool declar
     if (!isLegal(s, w, {Kind::Daiminkan})) return;
     ++daiminkanOpp;
     auto j = opportunity(v, s, "daiminkan", tile.type);
+    j["indicatorSampleK"] = indicatorSampleK;
     const bool ron = isLegal(s, w, {Kind::Ron});
     daiminkanRonAvail += ron;
     j["daiminkanRonAvail"] = ron;
@@ -717,7 +772,7 @@ void KanShadow::discard(const View& v, int discarder, PhysTile tile, bool declar
             j["ponTurns"] = pon.turns;
             j["wouldPon"] = pon.wouldPon();
             j["V_current"] = current;
-            evaluate(j, v, s, tile.type, Kind::Daiminkan, ctx, params, b, tile.red);
+            evaluate(j, v, s, tile.type, Kind::Daiminkan, ctx, params, b, indicatorSampleK, tile.red);
             const double value = j.at("V_daiminkan");
             const double diff = value - std::max(pon.stay, pon.best.call);
             const double vsCurrent = value - current;

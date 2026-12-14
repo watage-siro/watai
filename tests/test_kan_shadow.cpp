@@ -29,10 +29,10 @@ View draw(std::initializer_list<int> types) {
 
 struct Fixture {
     std::ostringstream stream;
-    KanShadow shadow{stream};
+    KanShadow shadow;
     EvProfile profile = evSimProfile();
 
-    Fixture() {
+    explicit Fixture(int k = 0) : shadow(stream, 0, k) {
         profile.kanShadow = &shadow;
         profile.params.cachePow2 = 10;
     }
@@ -55,6 +55,28 @@ struct Fixture {
 }
 
 int main() {
+    {
+        sanma::Counts pool{};
+        pool[9] = 2;
+        pool[10] = pool[11] = 3;
+        pool[12] = 4;
+        pool[13] = 1;
+        // Eligible mass 12 in order 12,10,11,9. Midpoints 3,9.
+        auto a = detail::sampleIndicators(pool, 2);
+        check(a == detail::sampleIndicators(pool, 2) && a.size() == 2 &&
+              a[0].first == 12 && a[1].first == 11, "deterministic weighted selection");
+        check(std::abs(a[0].second - 4.0*13/7) < 1e-12 &&
+              std::abs(a[0].second + a[1].second - 13) < 1e-12, "indicator weight conservation");
+        check(detail::sampleIndicators(pool, 0).empty() &&
+              detail::sampleIndicators(pool, 5).empty() &&
+              detail::sampleIndicators(pool, 6).empty(), "exact indicator mode");
+        pool[10] = pool[11] = 2;
+        auto all = detail::sampleIndicators(pool, 4);
+        check(all.size() == 4 && all[0].first == 12 && all[1].first == 9 &&
+              all[2].first == 10 && all[3].first == 11, "distinct common columns");
+        pool[9] = 1;
+        check(detail::sampleIndicators(pool, 4).empty(), "too few common columns");
+    }
     {
         Fixture f;
         auto v = draw({27,27,27,27,31,31,31,31,9,10,11,18,19,30});
@@ -372,6 +394,18 @@ int main() {
               j["scanMs"] >= 0 && j["rinshanMs"] >= 0 && j["evaluateDiscardsEvDiscard"] == 1 &&
               j["evaluateDiscardsEvKan"] == (red ? j["indicatorColumns"] : Json(0)),
               "kakan accounting");
+        if (red) {
+            Fixture exact(34), sampled(3);
+            auto full = exact.run(v), small = sampled.run(v);
+            check(j["indicatorSampleK"] == 0 && full["indicatorSampleK"] == 34 &&
+                  !full["indicatorSampled"] && full["indicatorColumns"] == j["indicatorColumns"] &&
+                  full["A_kan"] == j["A_kan"] && full["L_kan"] == j["L_kan"] &&
+                  full["diff"] == j["diff"], "large K exact kakan");
+            check(small["indicatorSampleK"] == 3 && small["indicatorSampled"] &&
+                  small["indicatorSampleColumns"] == 3 && small["indicatorColumns"] == 3*25 &&
+                  small["evaluateDiscardsEvKan"] == small["indicatorColumns"] &&
+                  small["V_discard"] == j["V_discard"], "sampled kakan columns");
+        }
         for (double factor : {1.5,2.0}) {
             auto x = j[factor == 1.5 ? "chankan1_5x" : "chankan2x"];
             const double value = (1-factor*p)*after-factor*c;

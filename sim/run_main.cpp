@@ -17,6 +17,7 @@
 //   --ev-[no-]nuki-value   early structural nuki estimator (default ON)
 //   --ev-pon               enable EV seat pon decisions (default OFF)
 //   --pon-log PATH         log decisions as JSONL (implies --ev-pon)
+//   --kan-shadow-indicator-sample K sample K delayed indicator types (default exact)
 //   --kan-shadow-log PATH log EV kan opportunities without changing policy
 //   --pon-census PATH      shadow legal pon opportunities on the EV seat
 //   --nuki-log PATH        log EV nuki decisions without changing policy
@@ -132,6 +133,7 @@ int main(int argc, char** argv) {
     std::string tracePath;
     bool nukiValue = EvProfile{}.nukiValue;
     bool evPon = false;
+    int indicatorSampleK = 0;
     std::string ponPath, ponLogPath, kanPath;
     std::string nukiPath;
     std::string evLatencyPath;
@@ -184,6 +186,10 @@ int main(int argc, char** argv) {
             }
             (production ? ponLogPath : ponPath) = argv[++i];
         }
+        else if (!std::strcmp(argv[i], "--kan-shadow-indicator-sample")) {
+            if (!readInteger(argc, argv, i, indicatorSampleK, 1, std::numeric_limits<int>::max()))
+                return 2;
+        }
         else if (!std::strcmp(argv[i], "--kan-shadow-log")) {
             if (i + 1 == argc || !argv[i + 1][0] || !std::strncmp(argv[i + 1], "--", 2)) {
                 std::fprintf(stderr, "--kan-shadow-log requires a path\n");
@@ -225,6 +231,10 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "--games is too large for --crn\n");
         return 2;
     }
+    if (indicatorSampleK && kanPath.empty()) {
+        std::fprintf(stderr, "--kan-shadow-indicator-sample requires --kan-shadow-log\n");
+        return 2;
+    }
     if (!kanPath.empty() && (profile == "none" || kanPath == logPath || kanPath == tracePath ||
             kanPath == ponPath || kanPath == ponLogPath || kanPath == nukiPath || kanPath == evLatencyPath)) {
         std::fprintf(stderr, "--kan-shadow-log requires an EV seat and a separate log path\n");
@@ -253,7 +263,7 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "cannot open kan shadow log: %s\n", kanPath.c_str());
             return 2;
         }
-        liveProfile.kanShadow = simProfile.kanShadow = &kan.emplace(*kanFile, seed);
+        liveProfile.kanShadow = simProfile.kanShadow = &kan.emplace(*kanFile, seed, indicatorSampleK);
     }
     std::ofstream ponFile, ponLogFile;
     if (!ponLogPath.empty()) {

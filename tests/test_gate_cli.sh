@@ -90,6 +90,10 @@ for games in 0 -1 1junk 18446744073709551616; do
     expect_error '--games requires an integer' ./build/sim_run --games "$games"
 done
 expect_error '--games requires an integer' ./build/sim_run --games
+for k in 0 -1 2x 2147483648; do
+    expect_error '--kan-shadow-indicator-sample requires an integer' ./build/sim_run --kan-shadow-indicator-sample "$k"
+done
+expect_error '--kan-shadow-indicator-sample requires --kan-shadow-log' ./build/sim_run --kan-shadow-indicator-sample 1
 case $(getconf LONG_BIT) in
     32) long_max=2147483647 ;;
     64) long_max=9223372036854775807 ;;
