@@ -211,17 +211,25 @@ static Action riichiDraw(const View& v, bool phase5, DefenseCounters& dc) {
     return tsumogiriAction(v);
 }
 
-Action HeuristicRonWindowPlayer::onKan(const View& v, int, KanWindow kind, int tile) {
+static Action kanResponse(const View& v, KanWindow kind, int tile) {
     const KanKind kan = kind == KanWindow::Ankan ? KanKind::Ankan : KanKind::Kakan;
     if (isLegal(legalStateFor(v), {DecisionWindow::KanResponse, tile, false, false, kan},
                 {LegalActionKind::Ron})) return {ActType::Ron};
     return {};
 }
 
-Action HeuristicRonWindowPlayer::onNuki(const View& v, int) {
+static Action nukiResponse(const View& v) {
     if (isLegal(legalStateFor(v), {DecisionWindow::NukiResponse, kNorth},
                 {LegalActionKind::Ron})) return {ActType::Ron};
     return {};
+}
+
+Action HeuristicRonWindowPlayer::onKan(const View& v, int, KanWindow kind, int tile) {
+    return kanResponse(v, kind, tile);
+}
+
+Action HeuristicRonWindowPlayer::onNuki(const View& v, int) {
+    return nukiResponse(v);
 }
 
 Action HeuristicPlayer::onDraw(const View& v) {
@@ -1303,9 +1311,13 @@ Action EvPlayer::onDiscardInner(const View& v, int discarder, PhysTile tile) {
     return a;
 }
 
-Action EvPlayer::onKan(const View&, int, KanWindow, int) { return Action{}; }
+Action EvPlayer::onKan(const View& v, int, KanWindow kind, int tile) {
+    return profile_.ronWindows ? kanResponse(v, kind, tile) : Action{};
+}
 
-Action EvPlayer::onNuki(const View&, int) { return Action{}; }
+Action EvPlayer::onNuki(const View& v, int) {
+    return profile_.ronWindows ? nukiResponse(v) : Action{};
+}
 
 // ------------------------------------------------------------------
 // RandomPlayer (fuzz driver)

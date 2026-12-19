@@ -155,10 +155,10 @@ double elapsed(Clock::time_point start) {
 // Keep columns serial: engine/ev.cpp mutates shared SegTable instances
 // and static memo arrays. Independent Evaluators do not isolate those writes.
 struct ScanStats {
-    int columns = 0, discards = 0, hands = 0;
+    int columns = 0, discards = 0, hands = 0, redFixedHands = 0;
     std::map<int, int> horizons;
     Json values = Json::object();
-    Choice redFixed;
+    Choice redFixed, reachRedFixed;
     void write(Json& j, const std::string& branch) const {
         auto& hist = j["effectiveTurns" + branch] = Json::object();
         for (auto [t, count] : horizons) hist[std::to_string(t)] = count;
@@ -326,6 +326,18 @@ Choice scan(const View& v, const LegalState& s, const Counts& visible,
             // Net the deposit against attack, keeping L strictly discard risk.
             Choice candidate{d, a.ev - 1000, losses[i]};
             if (reach->tile < 0 || candidate.value() > reach->value()) *reach = candidate;
+            if (normal) {
+                if (r.closedReds[d] > hand[d]) {
+                    --r.closedReds[d];
+                    --r.redFives;
+                    ++stats.redFixedHands;
+                    const auto corrected = evaluateHand(hand, after, r, params, horizons[d]);
+                    checkPonEv(corrected);
+                    candidate.attack = corrected.ev - 1000;
+                }
+                auto& fixed = stats.reachRedFixed;
+                if (fixed.tile < 0 || candidate.value() > fixed.value()) fixed = candidate;
+            }
         }
     };
     if (!sample.empty()) {
@@ -443,6 +455,7 @@ Baseline prepare(const View& v, const LegalState& s, const EvContext& ctx,
         v.menzen() ? &reach : nullptr, false, b.stats, nullptr, true);
     j["scanMs"] = elapsed(start);
     b.stats.write(j, "Discard");
+    j["evaluateHandRedFixed"] = b.stats.redFixedHands;
     j["_values"] = b.stats.values;
     const auto& discard = b.discard;
     j["V_discard"] = discard.value();
@@ -587,9 +600,30 @@ void evaluate(Json& j, const View& v, const LegalState& s, int t, Kind kind,
     const double diff = value - discard.value(), vsBest = value - best;
     if (!std::isfinite(diff * diff)) throw std::runtime_error("nonfinite diff");
     j[added ? "V_kakan" : "V_ankan"] = value;
-    j["diffRedFixed"] = value - (b.stats.redFixed.tile < 0 ? discard : b.stats.redFixed).value();
+    const double fixed = (b.stats.redFixed.tile < 0 ? discard : b.stats.redFixed).value();
+    j["diffRedFixed"] = value - fixed;
+    if (!added) {
+        const auto& r = b.stats.reachRedFixed;
+        if (r.tile >= 0) j["V_riichiRedFixed"] = r.value();
+        j["diffRedFixedVsBest"] = value - (r.tile < 0 ? fixed : std::max(fixed, r.value()));
+    }
     if (added) {
         const double after = j.at("V_kakanAfter");
+        // L is unconditional. Vary the conditional total payment independently.
+        // The absolute 1% / 8000 pt stress is illustrative, including at p=0.
+        auto scenario = [&](double p, double payment) {
+            const double v = (1 - p) * after - p * payment;
+            return Json{{"p", p}, {"conditionalPayment", payment}, {"V_kakan", v},
+                        {"diffVsBest", v - best}};
+        };
+        j["chankanStress"] = scenario(0.01, 8000);
+        auto& grid = j["chankanGrid"] = Json::array();
+        if (robbery.pAny > 0) {
+            const double payment = robbery.L / robbery.pAny;
+            for (double pf : {0.5, 1., 1.5, 2.})
+                for (double cf : {0.5, 1., 1.5, 2.})
+                    grid.push_back(scenario(std::min(1., pf * robbery.pAny), cf * payment));
+        }
         j["flipMargin"] = vsBest; // extra C + extra p * V_after in points to reach equality
         for (double factor : {1.5, 2.0}) {
             const double p = std::min(1.0, factor * robbery.pAny);
@@ -654,6 +688,7 @@ void KanShadow::draw(const View& v, const EvContext& ctx, const EvParams& params
                 if (reused) {
                     j["scanMs"] = 0;
                     j["evaluateDiscardsEvDiscard"] = j["evaluateHandDiscard"] = 0;
+                    j["evaluateHandRedFixed"] = 0;
                 }
                 evaluate(j, v, s, a.tileType, a.kind, ctx, params, *baseline, indicatorSampleK);
                 const double diff = j.at("diff").get<double>();
@@ -698,6 +733,9 @@ void KanShadow::commit(const Action& action) {
         // Negative response IDs keep the draw sequence gap-free.
         j["decisionId"] = response ? -daiminkanOpp : drawId;
         j["runId"] = runId;
+        j["runKey"] = runKey;
+        if (action.type == ActType::Riichi && j.contains("_values"))
+            j["V_currentTileBasis"] = "ordinaryDiscard";
         if (j.contains("_values")) {
             const auto key = std::to_string(action.tileType);
             if ((action.type == ActType::Discard || action.type == ActType::Riichi) &&
@@ -710,8 +748,9 @@ void KanShadow::commit(const Action& action) {
         j["priorityAction"] = priority;
         j["comparable"] = comparable;
         if (comparable && !j.contains("failure")) {
-            if (j.at("kind") == "ankan") ++comparableAnkanCandidates;
-            else ++comparableKakanCandidates;
+            const bool added = j.at("kind") == "kakan";
+            ++(added ? comparableKakanCandidates : comparableAnkanCandidates);
+            (added ? comparableKakanDiffSum : comparableAnkanDiffSum) += j.at("diff").get<double>();
         }
         wouldAnkanComparable += comparable && j.value("wouldAnkan", false);
         wouldKakanComparable += comparable && j.value("wouldKakan", false);
@@ -732,6 +771,16 @@ void KanShadow::discard(const View& v, int discarder, PhysTile tile, bool declar
     daiminkanRonAvail += ron;
     j["daiminkanRonAvail"] = ron;
     j["discarder"] = discarder;
+    j["daiminkanComparable"] = false;
+    // Seat distance in draw order. No intervening calls or replacements.
+    const int distance = (v.self - discarder + 3) % 3;
+    const int passTurns = (s.drawable + 3 - distance) / 3;
+    const int ponTurns = s.drawable / 3;
+    const int kanTurns = (s.drawable - 1) / 3;
+    j["seatDistance"] = distance;
+    j["realTurnsPass"] = passTurns;
+    j["realTurnsPon"] = ponTurns;
+    j["realTurnsDaiminkan"] = kanTurns;
     auto scores = v.scores;
     std::sort(scores.begin(), scores.end());
     const int gap = scores[1] - s.score;
@@ -770,6 +819,9 @@ void KanShadow::discard(const View& v, int discarder, PhysTile tile, bool declar
             j["V_pass"] = pon.stay;
             j["V_pon"] = pon.best.call;
             j["ponTurns"] = pon.turns;
+            j["realMinusPonTurns"] = {{"pass", passTurns - pon.turns},
+                                      {"pon", ponTurns - pon.turns},
+                                      {"daiminkan", kanTurns - pon.turns}};
             j["wouldPon"] = pon.wouldPon();
             j["V_current"] = current;
             evaluate(j, v, s, tile.type, Kind::Daiminkan, ctx, params, b, indicatorSampleK, tile.red);
@@ -782,8 +834,14 @@ void KanShadow::discard(const View& v, int discarder, PhysTile tile, bool declar
             j["diffVsCurrent"] = vsCurrent;
             j["wouldDaiminkan"] = diff > 0;
             j["wouldDaiminkanVsCurrent"] = vsCurrent > 0;
-            wouldDaiminkan += !mismatch && diff > 0;
-            wouldDaiminkanVsCurrent += !mismatch && vsCurrent > 0;
+            if (!mismatch) {
+                j["daiminkanComparable"] = true;
+                ++daiminkanComparable;
+                daiminkanComparableDiffSum += diff;
+                daiminkanComparableCurrentDiffSum += vsCurrent;
+                wouldDaiminkan += diff > 0;
+                wouldDaiminkanVsCurrent += vsCurrent > 0;
+            }
             daiminkanDiffSum += diff;
             daiminkanDiffSqSum += diff * diff;
             daiminkanCurrentDiffSum += vsCurrent;
@@ -832,6 +890,11 @@ void KanShadow::summary(std::ostream& os) const {
        << " kakanShadowFail=" << kakanShadowFail
        << " wouldKakan=" << wouldKakan
        << " kakanDiffSum=" << kakanDiffSum
-       << " kakanDiffSqSum=" << kakanDiffSqSum << '\n';
+       << " kakanDiffSqSum=" << kakanDiffSqSum
+       << " comparableAnkanDiffSum=" << comparableAnkanDiffSum
+       << " comparableKakanDiffSum=" << comparableKakanDiffSum
+       << " daiminkanComparable=" << daiminkanComparable
+       << " daiminkanComparableDiffSum=" << daiminkanComparableDiffSum
+       << " daiminkanComparableCurrentDiffSum=" << daiminkanComparableCurrentDiffSum << '\n';
 }
 } // namespace sim

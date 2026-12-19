@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <ostream>
+#include <string>
 #include <utility>
 #include <vector>
 #include <nlohmann/json.hpp>
@@ -43,6 +44,7 @@ struct KanShadow {
     long comparableTurns = 0, priorityTurns = 0;
     // Successful candidates on comparable turns, then the positive subset.
     long comparableAnkanCandidates = 0, comparableKakanCandidates = 0;
+    double comparableAnkanDiffSum = 0, comparableKakanDiffSum = 0;
     long wouldAnkanComparable = 0, wouldKakanComparable = 0;
     long kakanShadowOk = 0, kakanShadowFail = 0, wouldKakan = 0;
     double kakanDiffSum = 0, kakanDiffSqSum = 0;
@@ -50,12 +52,17 @@ struct KanShadow {
     long daiminkanEligible = 0, daiminkanEligibleLast = 0, daiminkanEligibleSuukaikan = 0;
     long daiminkanOverlap = 0, daiminkanRonPriority = 0;
     long daiminkanShadowOk = 0, daiminkanShadowFail = 0;
+    long daiminkanComparable = 0;
+    double daiminkanComparableDiffSum = 0, daiminkanComparableCurrentDiffSum = 0;
     long wouldDaiminkan = 0, wouldDaiminkanVsCurrent = 0;
     double daiminkanDiffSum = 0, daiminkanDiffSqSum = 0;
     double daiminkanCurrentDiffSum = 0, daiminkanCurrentDiffSqSum = 0;
 
-    explicit KanShadow(std::ostream& stream, std::uint64_t seed = 0, int sampleK = 0)
-        : out(stream), runId(seed), indicatorSampleK(sampleK) {}
+    explicit KanShadow(std::ostream& stream, std::uint64_t seed = 0, int sampleK = 0,
+                       std::string key = {})
+        : out(stream), runId(seed), indicatorSampleK(sampleK),
+          runKey(key.empty() ? std::to_string(seed) + "/K=" + std::to_string(sampleK)
+                             : std::move(key)) {}
     void draw(const View&, const sanma::EvContext&, const sanma::EvParams&);
     void discard(const View&, int discarder, PhysTile, bool declaration,
                  const sanma::EvContext&, const sanma::EvParams&, bool ponEnabled);
@@ -66,6 +73,7 @@ struct KanShadow {
 private:
     std::uint64_t runId;
     int indicatorSampleK;
+    std::string runKey;
     long drawId = 0;
     std::vector<nlohmann::json> pending;
 };

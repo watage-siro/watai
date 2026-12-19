@@ -15,6 +15,8 @@
 //   --defense-trace PATH   write JSONL defense decision traces
 //                          (implies --ev-defense)
 //   --ev-[no-]nuki-value   early structural nuki estimator (default ON)
+//   --ev-ron-windows / --no-ev-ron-windows  target and L1 kan/nuki ron (default off)
+//   --l0-ron-windows / --no-l0-ron-windows  L0 kan/nuki ron (default off)
 //   --ev-pon               enable EV seat pon decisions (default OFF)
 //   --pon-log PATH         log decisions as JSONL (implies --ev-pon)
 //   --kan-shadow-indicator-sample K sample K delayed indicator types (default exact)
@@ -32,8 +34,11 @@
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <unistd.h>
 #include <fstream>
+#include <sstream>
 #include <limits>
 #include <string_view>
 #include <string>
@@ -126,6 +131,7 @@ int main(int argc, char** argv) {
     bool crn = false;
     bool validate = false;
     bool evPhase5 = EvProfile{}.phase5, l0Phase5 = false;
+    bool evRon = false, l0Ron = false;
     bool evDefense = false;
     bool commonTurnCapEnabled = sanma::EvParams{}.commonTurnCapEnabled;
     bool commonTurnEnabled = sanma::EvParams{}.commonTurnEnabled;
@@ -156,6 +162,10 @@ int main(int argc, char** argv) {
             validate = true;
         else if (!std::strcmp(argv[i], "--log") && i + 1 < argc)
             logPath = argv[++i];
+        else if (!std::strcmp(argv[i], "--ev-ron-windows")) evRon = true;
+        else if (!std::strcmp(argv[i], "--no-ev-ron-windows")) evRon = false;
+        else if (!std::strcmp(argv[i], "--l0-ron-windows")) l0Ron = true;
+        else if (!std::strcmp(argv[i], "--no-l0-ron-windows")) l0Ron = false;
         else if (!std::strcmp(argv[i], "--ev-phase5")) evPhase5 = true;
         else if (!std::strcmp(argv[i], "--ev-no-phase5")) evPhase5 = false;
         else if (!std::strcmp(argv[i], "--l0-phase5")) l0Phase5 = true;
@@ -263,7 +273,19 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "cannot open kan shadow log: %s\n", kanPath.c_str());
             return 2;
         }
-        liveProfile.kanShadow = simProfile.kanShadow = &kan.emplace(*kanFile, seed, indicatorSampleK);
+        std::ostringstream key;
+        key << seed << "/" << profile << "/" << environment << "/seat=" << evSeat
+            << "/crn=" << crn << "/pon=" << (evPon || !ponLogPath.empty())
+            << "/K=" << indicatorSampleK << "/evRon=" << evRon << "/l0Ron=" << l0Ron
+            << "/phase5=" << evPhase5 << "/l0Phase5=" << l0Phase5 << "/def=" << evDefense
+            << "/nuki=" << nukiValue << "/common=" << commonTurnEnabled
+            << "/cap=" << commonTurnCapEnabled << "/schema=2/run=";
+        if (const char* id = std::getenv("SANMA_RUN_ID"); id && *id)
+            key << id;
+        else
+            key << getpid() << '-' << std::chrono::system_clock::now().time_since_epoch().count();
+        liveProfile.kanShadow = simProfile.kanShadow =
+            &kan.emplace(*kanFile, seed, indicatorSampleK, key.str());
     }
     std::ofstream ponFile, ponLogFile;
     if (!ponLogPath.empty()) {
@@ -320,7 +342,10 @@ int main(int argc, char** argv) {
             simProfile.defenseTraceOut = &traceFile;
         }
     }
-    HeuristicPlayer heur;
+    liveProfile.ronWindows = simProfile.ronWindows = evRon;
+    HeuristicPlayer frozen;
+    HeuristicRonWindowPlayer windows;
+    HeuristicPlayer& heur = l0Ron ? static_cast<HeuristicPlayer&>(windows) : frozen;
     heur.setPhase5(l0Phase5);
     EvPlayer evLive(liveProfile);
     EvPlayer evSim(simProfile);
@@ -328,6 +353,7 @@ int main(int argc, char** argv) {
     EvProfile control = evSimProfile();
     control.defense = control.phase5 = control.nukiValue = true;
     control.params.commonTurnCapEnabled = control.params.commonTurnEnabled = true;
+    control.ronWindows = evRon;
     control.defenseValidate = validate;
     EvPlayer controls[] = {EvPlayer(control), EvPlayer(control)};
     RoleStats evStats, opponentStats;

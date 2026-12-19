@@ -6109,6 +6109,97 @@ static void testKanWindowPassFuriten() {
 // not pinfu: the 111p triplet; no iipeikou/honchan either).
 // ------------------------------------------------------------------
 
+// First hand only. One script serves all seats and delegates both responses
+// to the actual policy. Later hands simply discard each draw.
+struct WindowScript : Player {
+    Player& policy;
+    bool kokushi, furiten;
+    bool declared = false, replacement = false;
+    int responses = 0, winners = 0;
+    WindowScript(Player& p, bool k, bool f) : policy(p), kokushi(k), furiten(f) {}
+    const char* name() const override { return "window-script"; }
+    Action onNuki(const View&, int) override { return {}; }
+    Action onDiscard(const View& v, int from, PhysTile tile, bool) override {
+        if (!declared && !kokushi && v.self == 1 && from == 0 && tile.type == 25 &&
+            v.melds[1].empty()) return {ActType::Pon};
+        return {};
+    }
+    Action onKan(const View& v, int actor, KanWindow kind, int tile) override {
+        ++responses;
+        const auto result = policy.onKan(v, actor, kind, tile);
+        if (result.type == ActType::Ron) winners |= 1 << v.self;
+        if (furiten && v.self == 2) {
+            auto clean = v;
+            clean.discardCounts[2] = {};
+            clean.rivers[2].clear();
+            check("V other wait in own river blocks kakan ron",
+                  v.discardCounts[2][22] && !v.selfTempFuriten &&
+                  policy.onKan(clean, actor, kind, tile).type == ActType::Ron &&
+                  result.type == ActType::Pass);
+        }
+        return result;
+    }
+    Action onDraw(const View& v) override {
+        const Action discard{ActType::Discard, v.drawn.type, v.drawn.red};
+        if (declared) {
+            replacement |= v.self == 1 && v.drawnFromRinshan;
+            return discard;
+        }
+        if (v.self == 1 && v.drawable == (kokushi ? 1 : 2)) {
+            declared = true;
+            return kokushi ? Action{ActType::Ankan, 26} : Action{ActType::Kakan, 25};
+        }
+        Counts keep{};
+        if (v.self == 1) {
+            keep[kokushi ? 26 : 25] = 4;
+        } else if (kokushi) {
+            for (int t : {0,8,9,17,18,27,28,29,30,31,32,33}) ++keep[t];
+            ++keep[v.self == 0 ? 0 : 31];
+        } else if (v.self == 0) {
+            if (v.drawable == 53) return {ActType::Discard, 25};
+            return discard;
+        } else {
+            // 456p 123s 234s NN + 79s (or 67s with 5s discarded).
+            for (int t : {12,13,14,18,19,20,19,20,21,30,30,24,furiten ? 23 : 26})
+                ++keep[t];
+        }
+        auto counts = countsOf(v.hand);
+        for (auto tile : v.hand)
+            if (counts[tile.type] > keep[tile.type])
+                return {ActType::Discard, tile.type, tile.red};
+        return discard;
+    }
+};
+
+static void testWindowSettlement(Player& policy) {
+    for (int mode : {0,1,2}) {
+        const bool both = mode == 2, blocked = mode == 1;
+        WindowScript s(policy, both, blocked);
+        EngineOptions options;
+        options.validate = true;
+        const auto result = playHanchan({&s,&s,&s}, both ? 3624 : 335, options);
+        const auto& hand = result.kyoku.at(0);
+        check("V both responses requested, legal script",
+              s.responses == 2 && !result.fallbacks && !result.violations);
+        if (blocked) {
+            check("V furiten permits replacement", !s.winners && s.replacement &&
+                  hand.wins == std::array<int,3>{});
+            check("V seed 335 furiten exhaustive draw settlement",
+                  hand.ryukyoku && hand.delta == std::array<int,3>{-1000,-1000,2000});
+            continue;
+        }
+        // Kakan: chankan alone supplies yaku, plus 4s dora, 40 fu.
+        // Three-player kakan cannot pay both (the pon feeder is furiten).
+        // Ankan: two single-wait kokushi, dealer and nondealer.
+        const int east = both ? 48000 : 0, west = both ? 32000 : 2600;
+        check("V chankan winners, no replacement and exact payment",
+              s.winners == (both ? 5 : 4) && !s.replacement &&
+              hand.wins == std::array<int,3>{int(both),0,1} && hand.dealIn[1] &&
+              hand.winHandPoints == std::array<int,3>{east,0,west} &&
+              hand.delta == std::array<int,3>{east,-east-west,west});
+    }
+}
+
 static void testSituationalRon() {
     auto mkView = [](int drawable) {
         View v;
@@ -6122,6 +6213,30 @@ static void testSituationalRon() {
         return v;
     };
     const PhysTile winTile{19, false}; // 2s completes 234s
+    {
+        HeuristicPlayer old;
+        HeuristicRonWindowPlayer windows;
+        auto profile = evSimProfile();
+        EvPlayer off(profile);
+        profile.ronWindows = true;
+        EvPlayer on(profile);
+        for (Player* player : std::array<Player*,4>{&old,&off,&windows,&on}) {
+            const bool enabled = player == &windows || player == &on;
+            const auto expected = enabled ? ActType::Ron : ActType::Pass;
+            auto v = mkView(5);
+            check("V kan kind and opt-in", player->onKan(v,1,KanWindow::Kakan,19).type == expected &&
+                  player->onKan(v,1,KanWindow::Ankan,19).type == ActType::Pass);
+            v.rivers[0].push_back({22});
+            ++v.discardCounts[0][22];
+            check("V other wait furiten", player->onKan(v,1,KanWindow::Kakan,19).type == ActType::Pass);
+            v = mkView(5);
+            v.hand.clear();
+            for (int t : {0,0,8,9,17,18,26,27,28,29,31,32,33}) v.hand.push_back({t});
+            check("V kokushi North", player->onKan(v,1,KanWindow::Ankan,30).type == expected &&
+                  player->onNuki(v,1).type == expected);
+            if (enabled) testWindowSettlement(*player);
+        }
+    }
 
     {
         HeuristicPlayer hp;

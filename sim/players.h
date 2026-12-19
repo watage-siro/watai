@@ -69,6 +69,7 @@ struct EvProfile {
     bool ponCensus = false;
     std::ostream* ponCensusOut = nullptr;
     KanShadow* kanShadow = nullptr;
+    bool ronWindows = false;
 };
 
 struct PonCensusCounters {
