@@ -1,0 +1,90 @@
+# CircleCI fallback for phase-6 L1 ON remainder (draft, 2026-12-14).
+#
+# IMPORTANT: put this file on a branch based on the measurement commit
+# a928718a9e5c1ebbbb07780d267aa74b0fbddacd adding ONLY .circleci/config.yml,
+# so the measured code is byte-identical to the Actions run 49015120619.
+# Do not run it from current main (naki work has landed since).
+#
+# Settings below are the frozen L1 ON dispatch settings, hardcoded on
+# purpose (no parameter can silently change the measurement):
+#   base_seed=20261221 games_per_chunk=5 chunks=200 total_sets=1000
+#   profile=sim environment=l1 validate=ON defense=ON defense_trace=OFF
+#   phase5=ON l0_phase5=ON common_turn_cap=ON common_turn=ON
+#   nuki_value=ON nuki_log=OFF ev_latency=OFF
+#
+# Safety: run_measure defaults to false, so committing this file alone
+# starts nothing. chunk_list defaults to "1" = one already-completed
+# chunk, for the bit-compare smoke against the Actions artifact.
+# For the remainder, pass the 190 missing chunk indices explicitly
+# (completed on Actions: 1,2,3,6,12,14,15,18,27,30 -- NOT contiguous).
+# parallelism is the concurrency cap (10); each node walks its stride.
+version: 2.1
+
+parameters:
+  run_measure:
+    type: boolean
+    default: false
+  chunk_list:
+    type: string
+    default: "1"
+
+jobs:
+  measure:
+    docker:
+      - image: gcc:13-bookworm
+    resource_class: medium
+    parallelism: 10
+    environment:
+      CHUNK_LIST: << pipeline.parameters.chunk_list >>
+    steps:
+      - checkout
+      - run:
+          name: Select this node's chunks
+          command: |
+            set -eu
+            dup=$(printf '%s' "$CHUNK_LIST" | tr ',' '\n' | sort -n | uniq -d)
+            if [ -n "$dup" ]; then echo "duplicate chunk: $dup" >&2; exit 2; fi
+            node=${CIRCLE_NODE_INDEX:-0}
+            total=${CIRCLE_NODE_TOTAL:-1}
+            : > /tmp/chunks.txt
+            pos=0
+            old_ifs=$IFS
+            IFS=,
+            for chunk in $CHUNK_LIST; do
+              IFS=$old_ifs
+              case "$chunk" in ''|*[!0-9]*) echo "bad chunk: $chunk" >&2; exit 2;; esac
+              if [ "$chunk" -ge 200 ]; then echo "chunk out of range: $chunk" >&2; exit 2; fi
+              if [ $((pos % total)) -eq "$node" ]; then echo "$chunk" >> /tmp/chunks.txt; fi
+              pos=$((pos + 1))
+              IFS=,
+            done
+            IFS=$old_ifs
+            echo "node $node/$total chunks:"
+            cat /tmp/chunks.txt
+      - run:
+          name: Build sim_run (only if this node has chunks)
+          command: |
+            if [ -s /tmp/chunks.txt ]; then make sim_run; else echo "no chunks, skip build"; fi
+      - run:
+          name: Run chunks (frozen L1 ON settings)
+          no_output_timeout: 60m
+          command: |
+            set -eu
+            export VALIDATE=1 DEFENSE=1 DEFENSE_TRACE=0
+            export ENVIRONMENT=l1 PHASE5=1 L0_PHASE5=1
+            export COMMON_TURN_CAP=1 COMMON_TURN=1
+            export NUKI_VALUE=1 NUKI_LOG=0 EV_LATENCY=0
+            export TOTAL_SETS=1000 CHUNKS=200
+            while read -r idx; do
+              echo "=== chunk $idx ==="
+              bash scripts/measure_chunk.sh "$idx" 20261221 5 sim artifacts
+            done < /tmp/chunks.txt
+      - store_artifacts:
+          path: artifacts
+          destination: measure-chunks
+
+workflows:
+  measure:
+    when: << pipeline.parameters.run_measure >>
+    jobs:
+      - measure
