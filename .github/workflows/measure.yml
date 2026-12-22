@@ -93,8 +93,8 @@ on:
         default: ""
       max_parallel:
         description: "Max concurrent matrix jobs"
-        type: number
-        default: 10
+        required: false
+        default: "10"
 
 jobs:
   setup:
@@ -128,7 +128,7 @@ jobs:
     timeout-minutes: 300
     strategy:
       fail-fast: false
-      max-parallel: ${{ inputs.max_parallel }}
+      max-parallel: ${{ fromJSON(inputs.max_parallel) }}
       matrix:
         chunk: ${{ fromJSON(needs.setup.outputs.chunk_list) }}
     steps:
