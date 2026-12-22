@@ -87,6 +87,14 @@ on:
         description: "Record root EV latency JSONL"
         type: boolean
         default: false
+      chunk_list:
+        description: "Optional comma-separated chunk indices to run (empty = all chunks 0..chunks-1); for resuming the missing chunks of an interrupted run"
+        required: false
+        default: ""
+      max_parallel:
+        description: "Max concurrent matrix jobs"
+        type: number
+        default: 10
 
 jobs:
   setup:
@@ -95,8 +103,24 @@ jobs:
       chunk_list: ${{ steps.gen.outputs.chunk_list }}
     steps:
       - id: gen
+        env:
+          CHUNK_LIST_INPUT: ${{ inputs.chunk_list }}
+          CHUNKS_INPUT: ${{ inputs.chunks }}
         run: |
-          python3 -c 'import json; print("chunk_list=" + json.dumps(list(range(int("${{ inputs.chunks }}")))))' >> "$GITHUB_OUTPUT"
+          python3 - <<'PY' >> "$GITHUB_OUTPUT"
+          import json, os, sys
+          raw = os.environ.get("CHUNK_LIST_INPUT", "").strip()
+          total = int(os.environ["CHUNKS_INPUT"])
+          if raw:
+              chunks = [int(x) for x in raw.split(",") if x.strip() != ""]
+              if len(chunks) != len(set(chunks)):
+                  sys.exit("duplicate chunk in chunk_list")
+              if any(c < 0 or c >= total for c in chunks):
+                  sys.exit("chunk out of range in chunk_list")
+          else:
+              chunks = list(range(total))
+          print("chunk_list=" + json.dumps(chunks))
+          PY
 
   measure:
     needs: setup
@@ -104,6 +128,7 @@ jobs:
     timeout-minutes: 300
     strategy:
       fail-fast: false
+      max-parallel: ${{ inputs.max_parallel }}
       matrix:
         chunk: ${{ fromJSON(needs.setup.outputs.chunk_list) }}
     steps:
